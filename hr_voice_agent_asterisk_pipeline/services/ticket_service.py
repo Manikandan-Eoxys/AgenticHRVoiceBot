@@ -54,6 +54,43 @@ from database.db import get_db_connection
 
 logger = logging.getLogger("ticket-service")
 
+# DB constraint: priority IN ('Normal', 'Urgent', 'Confidential')
+VALID_PRIORITIES = {"Normal", "Urgent", "Confidential"}
+
+# Maps common LLM-generated priority labels → DB-valid values
+_PRIORITY_MAP: dict[str, str] = {
+    # low / medium → Normal
+    "low": "Normal",
+    "medium": "Normal",
+    "med": "Normal",
+    "minor": "Normal",
+    "routine": "Normal",
+    "general": "Normal",
+    "normal": "Normal",
+    # high / critical → Urgent
+    "high": "Urgent",
+    "highest": "Urgent",
+    "critical": "Urgent",
+    "urgent": "Urgent",
+    "asap": "Urgent",
+    "immediate": "Urgent",
+    "important": "Urgent",
+    # sensitive / confidential
+    "confidential": "Confidential",
+    "sensitive": "Confidential",
+    "private": "Confidential",
+}
+
+
+def _normalize_priority(priority: str) -> str:
+    """Map any free-form priority string to one of the DB-allowed values:
+    'Normal', 'Urgent', or 'Confidential'.  Defaults to 'Normal'."""
+    if not priority:
+        return "Normal"
+    key = priority.strip().lower()
+    return _PRIORITY_MAP.get(key, "Normal")
+
+
 VALID_TICKET_CATEGORIES = {
     "Payroll & Salary Issues": [
         "PAYROLL_SALARY_DISCREPANCY",
@@ -183,6 +220,10 @@ class TicketService:
         """Creates a new HR ticket in hr_tickets with a unique ticket number."""
         cat, t_type = self._match_category_and_type(category, ticket_type)
 
+        # Normalise priority → DB-allowed values ('Normal', 'Urgent', 'Confidential')
+        norm_priority = _normalize_priority(priority)
+        logger.debug("[TicketService] Priority '%s' normalised to '%s'", priority, norm_priority)
+
         # Generate ticket reference e.g. TICK-2026-XXXX
         random_suffix = random.randint(1000, 9999)
         ticket_number = f"TICK-{random_suffix}"
@@ -198,7 +239,7 @@ class TicketService:
         ticket_id = self._execute(
             """INSERT INTO hr_tickets (ticket_number, employee_id, category, ticket_type, description, status, priority)
                VALUES (%s, %s, %s, %s, %s, 'Open', %s)""",
-            (ticket_number, str(employee_id), cat, t_type, description or "Assistance requested", priority)
+            (ticket_number, str(employee_id), cat, t_type, description or "Assistance requested", norm_priority)
         )
 
         friendly_type = t_type.replace("_", " ").title()
@@ -208,7 +249,7 @@ class TicketService:
             "ticket_number": ticket_number,
             "category": cat,
             "ticket_type": t_type,
-            "priority": priority,
+            "priority": norm_priority,
             "status": "Open",
             "message": f"I have created HR ticket {ticket_number} under {cat} for '{friendly_type}'. Our HR operations team will review this and follow up with you."
         }

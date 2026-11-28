@@ -60,6 +60,33 @@ class Config:
     TTS_MODEL    = os.getenv("TTS_MODEL", "aura-2-thalia-en")
     TTS_VOICE    = os.getenv("TTS_VOICE", "")
 
+    # Multi-language (Sarvam STT / Translator / TTS)
+    MULTI_STT_API_KEY       = os.getenv("MULTI_STT_API_KEY") or STT_API_KEY
+    MULTI_STT_MODEL         = os.getenv("MULTI_STT_MODEL") or STT_MODEL or ("saaras:v3" if (os.getenv("MULTI_STT_API_KEY") or "").startswith("sk_") else "nova-3")
+    MULTI_STT_LANGUAGE      = os.getenv("MULTI_STT_LANGUAGE") or os.getenv("DEEPGRAM_LANGUAGE") or STT_LANGUAGE
+    STT_PROVIDER            = os.getenv("STT_PROVIDER", "sarvam" if (MULTI_STT_API_KEY or "").startswith("sk_") else "deepgram").strip().lower()
+
+    MULTI_TTS_API_KEY       = os.getenv("MULTI_TTS_API_KEY") or os.getenv("SARVAM_API_KEY") or TTS_API_KEY
+    MULTI_TTS_MODEL         = os.getenv("MULTI_TTS_MODEL") or os.getenv("SARVAM_MODEL", "bulbul:v4-flash")
+    MULTI_TTS_SPEAKER       = os.getenv("MULTI_TTS_SPEAKER") or os.getenv("SARVAM_SPEAKER") or TTS_VOICE or "ritu_hi_customer"
+    MULTI_TTS_LANGUAGE_CODE = os.getenv("MULTI_TTS_LANGUAGE_CODE") or os.getenv("SARVAM_LANGUAGE_CODE", "hi-IN")
+    MULTI_TTS_PACE          = float(os.getenv("MULTI_TTS_PACE", "1.0"))
+
+    TRANSLATOR_API_KEY          = os.getenv("TRANSLATOR_API_KEY") or os.getenv("SARVAM_TRANSLATOR_API_KEY") or MULTI_TTS_API_KEY
+    TRANSLATOR_MODEL            = os.getenv("TRANSLATOR_MODEL", "mayura:v1")
+    TRANSLATION_MODE            = os.getenv("TRANSLATION_MODE", "modern-colloquial")
+    TRANSLATION_NUMERALS_FORMAT = os.getenv("TRANSLATION_NUMERALS_FORMAT", "international")
+    TRANSLATION_ENABLED         = os.getenv("TRANSLATION_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+    PRIMARY_LANGUAGE            = (os.getenv("PRIMARY_LANGUAGE") or (MULTI_STT_LANGUAGE[:2] if MULTI_STT_LANGUAGE else "en")).strip().lower()
+
+    DEEPGRAM_API_KEY     = STT_API_KEY
+    DEEPGRAM_MODEL       = STT_MODEL
+    DEEPGRAM_LANGUAGE    = STT_LANGUAGE
+    SARVAM_API_KEY       = MULTI_TTS_API_KEY
+    SARVAM_SPEAKER       = MULTI_TTS_SPEAKER
+    SARVAM_MODEL         = MULTI_TTS_MODEL
+    SARVAM_LANGUAGE_CODE = MULTI_TTS_LANGUAGE_CODE
+
     # LLM selection: auto | local | openrouter | groq  (see llm_selector.py)
     LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
  
@@ -275,3 +302,27 @@ OUTBOUND_API_PORT             = Config.OUTBOUND_API_PORT
 OUTBOUND_API_KEY              = Config.OUTBOUND_API_KEY
 COORDINATOR_PHONE_NUMBER      = Config.COORDINATOR_PHONE_NUMBER
 COORDINATOR_DIAL_TIMEOUT_SECONDS = Config.COORDINATOR_DIAL_TIMEOUT_SECONDS
+
+# Multi-language & Translation
+STT_PROVIDER                = Config.STT_PROVIDER
+MULTI_STT_API_KEY           = Config.MULTI_STT_API_KEY
+MULTI_STT_MODEL             = Config.MULTI_STT_MODEL
+MULTI_STT_LANGUAGE          = Config.MULTI_STT_LANGUAGE
+MULTI_TTS_API_KEY           = Config.MULTI_TTS_API_KEY
+MULTI_TTS_MODEL             = Config.MULTI_TTS_MODEL
+MULTI_TTS_SPEAKER           = Config.MULTI_TTS_SPEAKER
+MULTI_TTS_LANGUAGE_CODE     = Config.MULTI_TTS_LANGUAGE_CODE
+MULTI_TTS_PACE              = Config.MULTI_TTS_PACE
+TRANSLATOR_API_KEY          = Config.TRANSLATOR_API_KEY
+TRANSLATOR_MODEL            = Config.TRANSLATOR_MODEL
+TRANSLATION_MODE            = Config.TRANSLATION_MODE
+TRANSLATION_NUMERALS_FORMAT = Config.TRANSLATION_NUMERALS_FORMAT
+TRANSLATION_ENABLED         = Config.TRANSLATION_ENABLED
+PRIMARY_LANGUAGE            = Config.PRIMARY_LANGUAGE
+DEEPGRAM_API_KEY            = Config.DEEPGRAM_API_KEY
+DEEPGRAM_MODEL              = Config.DEEPGRAM_MODEL
+DEEPGRAM_LANGUAGE           = Config.DEEPGRAM_LANGUAGE
+SARVAM_API_KEY              = Config.SARVAM_API_KEY
+SARVAM_SPEAKER              = Config.SARVAM_SPEAKER
+SARVAM_MODEL                = Config.SARVAM_MODEL
+SARVAM_LANGUAGE_CODE        = Config.SARVAM_LANGUAGE_CODE

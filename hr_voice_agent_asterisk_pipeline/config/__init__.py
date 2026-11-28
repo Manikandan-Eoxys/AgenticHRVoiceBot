@@ -37,6 +37,28 @@ __all__ = [
     "TTS_PROVIDER",
     "TTS_MODEL",
     "TTS_VOICE",
+    "STT_PROVIDER",
+    "MULTI_STT_API_KEY",
+    "MULTI_STT_MODEL",
+    "MULTI_STT_LANGUAGE",
+    "MULTI_TTS_API_KEY",
+    "MULTI_TTS_MODEL",
+    "MULTI_TTS_SPEAKER",
+    "MULTI_TTS_LANGUAGE_CODE",
+    "MULTI_TTS_PACE",
+    "TRANSLATOR_API_KEY",
+    "TRANSLATOR_MODEL",
+    "TRANSLATION_MODE",
+    "TRANSLATION_NUMERALS_FORMAT",
+    "TRANSLATION_ENABLED",
+    "PRIMARY_LANGUAGE",
+    "DEEPGRAM_API_KEY",
+    "DEEPGRAM_MODEL",
+    "DEEPGRAM_LANGUAGE",
+    "SARVAM_API_KEY",
+    "SARVAM_SPEAKER",
+    "SARVAM_MODEL",
+    "SARVAM_LANGUAGE_CODE",
     "LLM_PROVIDER",
     "MYSQL_HOST",
     "MYSQL_USER",
@@ -101,6 +123,28 @@ if TYPE_CHECKING:
         STT_MODEL: str
         STT_LANGUAGE: str
         TTS_API_KEY: Optional[str]
+        STT_PROVIDER: str
+        MULTI_STT_API_KEY: Optional[str]
+        MULTI_STT_MODEL: str
+        MULTI_STT_LANGUAGE: str
+        MULTI_TTS_API_KEY: Optional[str]
+        MULTI_TTS_MODEL: str
+        MULTI_TTS_SPEAKER: str
+        MULTI_TTS_LANGUAGE_CODE: str
+        MULTI_TTS_PACE: float
+        TRANSLATOR_API_KEY: Optional[str]
+        TRANSLATOR_MODEL: str
+        TRANSLATION_MODE: str
+        TRANSLATION_NUMERALS_FORMAT: str
+        TRANSLATION_ENABLED: bool
+        PRIMARY_LANGUAGE: str
+        DEEPGRAM_API_KEY: Optional[str]
+        DEEPGRAM_MODEL: str
+        DEEPGRAM_LANGUAGE: str
+        SARVAM_API_KEY: Optional[str]
+        SARVAM_SPEAKER: str
+        SARVAM_MODEL: str
+        SARVAM_LANGUAGE_CODE: str
         LLM_PROVIDER: str
         LOG_LEVEL: str
         COVERAGE_THRESHOLD: float
