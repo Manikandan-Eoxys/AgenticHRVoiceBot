@@ -1112,7 +1112,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
                         last_assistant_msg = ""
                         for msg in reversed(self.chat_ctx.items):
                             if getattr(msg, "role", None) == "assistant":
-                                last_assistant_msg = str(getattr(msg, "content", "") or "").lower()
+                                last_assistant_msg = (getattr(msg, "content", "") or "").lower()
                                 break
                         asked_anything_else = any(
                             phrase in last_assistant_msg

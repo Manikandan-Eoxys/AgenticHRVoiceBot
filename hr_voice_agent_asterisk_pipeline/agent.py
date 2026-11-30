@@ -85,7 +85,7 @@ def validate_config() -> bool:
     return True
 
 
-async def main() -> None:
+async def run_asterisk_telephony_server() -> None:
     # 1. Logging and Monitoring
     try:
         install_monitoring_handler()
@@ -210,7 +210,7 @@ def run() -> None:
         force=True,
     )
     try:
-        asyncio.run(main())
+        asyncio.run(run_asterisk_telephony_server())
     except (KeyboardInterrupt, SystemExit):
         logger.info("Server exiting.")
 
