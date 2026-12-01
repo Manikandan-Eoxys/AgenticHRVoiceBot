@@ -323,8 +323,15 @@ class AgentToolsController:
         baseline_goals = ["g13_coordinator"]
 
         # Pre-auth turn: expose only verification and coordinator
+        # Exclude blocking keypad collector and department listings from LLM schema
         if not is_verified:
-            return self.get_tools_for_goals("g01_identity", *baseline_goals)
+            tools = self.get_tools_for_goals("g01_identity", *baseline_goals)
+            return [
+                t for t in tools
+                if getattr(getattr(t, "info", None), "name", getattr(t, "__name__", "")) not in (
+                    "collect_employee_id_via_keypad", "list_department_employees"
+                )
+            ]
 
         text = (user_text or "").lower()
         selected_goals = list(baseline_goals)

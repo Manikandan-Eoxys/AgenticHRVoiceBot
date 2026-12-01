@@ -118,6 +118,27 @@ class ChatContext:
     def copy(self) -> ChatContext:
         return ChatContext([ChatMessage(role=m.role, content=m.content, tool_calls=m.tool_calls, tool_call_id=m.tool_call_id) for m in self.messages])
 
+    def truncate_sliding_window(self, max_history_turns: int = 4) -> None:
+        """
+        Keeps system instruction, caller identity confirmation, and recent turns.
+        Prevents exhausting strict LLM rate limits (e.g. Groq 8,000 TPM limit).
+        """
+        if len(self.messages) <= max_history_turns * 2 + 2:
+            return
+
+        system_msgs = [m for m in self.messages if m.role == "system"]
+        verified_msgs = [
+            m for m in self.messages
+            if "Identity locked to employee" in m.content or "verified for employee" in m.content
+        ]
+        recent_msgs = self.messages[-(max_history_turns * 2):]
+
+        merged: List[ChatMessage] = []
+        for m in system_msgs + verified_msgs + recent_msgs:
+            if m not in merged:
+                merged.append(m)
+        self.messages = merged
+
     def to_provider_format(self, format: str = "openai") -> tuple[list[dict], list]:
         """Converts internal messages to OpenAI-compatible dict format."""
         formatted = []
@@ -346,52 +367,59 @@ class OpenAICompatibleStream(LLMStream["OpenAICompatibleLLM"]):
 
         timeout = aiohttp.ClientTimeout(total=self._conn_options.timeout)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, headers=headers, json=payload) as resp:
-                if resp.status >= 400:
-                    err_text = await resp.text()
-                    raise APIStatusError(f"HTTP {resp.status}: {err_text}", status_code=resp.status)
-                accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
-                async for line in resp.content:
-                    line_str = line.decode("utf-8").strip()
-                    if not line_str.startswith("data:"):
+            for attempt in range(2):
+                async with session.post(url, headers=headers, json=payload) as resp:
+                    if resp.status == 429 and attempt == 0:
+                        err_text = await resp.text()
+                        logger.warning(f"⚠️ [LLM 429 Rate Limit] Backing off 1.6s before retry ({err_text[:120]}...)")
+                        await asyncio.sleep(1.6)
                         continue
-                    data_str = line_str[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        parsed = json.loads(data_str)
-                        choices = parsed.get("choices", [])
-                        if not choices:
+                    if resp.status >= 400:
+                        err_text = await resp.text()
+                        raise APIStatusError(f"HTTP {resp.status}: {err_text}", status_code=resp.status)
+                    accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
+                    async for line in resp.content:
+                        line_str = line.decode("utf-8").strip()
+                        if not line_str.startswith("data:"):
                             continue
-                        delta_dict = choices[0].get("delta", {})
-                        content = delta_dict.get("content")
-                        tool_calls = delta_dict.get("tool_calls")
-                        if content:
-                            chunk = ChatChunk(delta=ChoiceDelta(content=content))
-                            await self._queue.put(chunk)
-                        if tool_calls:
-                            for tc in tool_calls:
-                                idx = tc.get("index", 0)
-                                if idx not in accumulated_tool_calls:
-                                    accumulated_tool_calls[idx] = {
-                                        "id": tc.get("id", ""),
-                                        "type": "function",
-                                        "function": {"name": "", "arguments": ""},
-                                    }
-                                if tc.get("id"):
-                                    accumulated_tool_calls[idx]["id"] = tc["id"]
-                                fn = tc.get("function", {})
-                                if fn.get("name"):
-                                    accumulated_tool_calls[idx]["function"]["name"] += fn["name"]
-                                if fn.get("arguments"):
-                                    accumulated_tool_calls[idx]["function"]["arguments"] += fn["arguments"]
-                    except Exception:
-                        continue
+                        data_str = line_str[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            parsed = json.loads(data_str)
+                            choices = parsed.get("choices", [])
+                            if not choices:
+                                continue
+                            delta_dict = choices[0].get("delta", {})
+                            content = delta_dict.get("content")
+                            tool_calls = delta_dict.get("tool_calls")
+                            if content:
+                                chunk = ChatChunk(delta=ChoiceDelta(content=content))
+                                await self._queue.put(chunk)
+                            if tool_calls:
+                                for tc in tool_calls:
+                                    idx = tc.get("index", 0)
+                                    if idx not in accumulated_tool_calls:
+                                        accumulated_tool_calls[idx] = {
+                                            "id": tc.get("id", ""),
+                                            "type": "function",
+                                            "function": {"name": "", "arguments": ""},
+                                        }
+                                    if tc.get("id"):
+                                        accumulated_tool_calls[idx]["id"] = tc["id"]
+                                    fn = tc.get("function", {})
+                                    if fn.get("name"):
+                                        accumulated_tool_calls[idx]["function"]["name"] += fn["name"]
+                                    if fn.get("arguments"):
+                                        accumulated_tool_calls[idx]["function"]["arguments"] += fn["arguments"]
+                        except Exception:
+                            continue
 
-                if accumulated_tool_calls:
-                    complete_calls = list(accumulated_tool_calls.values())
-                    chunk = ChatChunk(delta=ChoiceDelta(tool_calls=complete_calls))
-                    await self._queue.put(chunk)
+                    if accumulated_tool_calls:
+                        complete_calls = list(accumulated_tool_calls.values())
+                        chunk = ChatChunk(delta=ChoiceDelta(tool_calls=complete_calls))
+                        await self._queue.put(chunk)
+                    break
 
 
 class OpenAICompatibleLLM(LLM):

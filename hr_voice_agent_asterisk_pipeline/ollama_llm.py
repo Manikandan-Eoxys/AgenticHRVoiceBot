@@ -641,15 +641,20 @@ class FallbackLLMStream(LLMStream):
         # ---- Step 3: use local Ollama ----
         # Reached when: cloud is degraded, OR cloud failed (case B or C) before sending anything.
         logger.info("[FallbackLLM] Using local Ollama fallback.")
-        fallback_stream = self._fallback_obj.fallback_llm.chat(
-            chat_ctx=self._chat_ctx,
-            tools=self._tools,
-            conn_options=self._conn_options,
-            **self._kwargs,
-        )
-        # Forward Ollama's chunks to LiveKit exactly like the cloud's chunks.
-        async for chunk in fallback_stream:
-            self._event_ch.send_nowait(chunk)
+        try:
+            fallback_stream = self._fallback_obj.fallback_llm.chat(
+                chat_ctx=self._chat_ctx,
+                tools=self._tools,
+                conn_options=self._conn_options,
+                **self._kwargs,
+            )
+            # Forward Ollama's chunks to LiveKit exactly like the cloud's chunks.
+            async for chunk in fallback_stream:
+                self._event_ch.send_nowait(chunk)
+        except Exception as fe:
+            logger.warning("[FallbackLLM] Local Ollama fallback failed (%s). Resetting primary degradation.", fe)
+            self._fallback_obj._primary_degraded = False
+            raise
 
 
 class FallbackLLM(LLM):

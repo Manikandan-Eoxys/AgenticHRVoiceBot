@@ -1,0 +1,800 @@
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/.env.example /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/.env.example
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/.env.example	2026-11-28 06:14:30.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/.env.example	2026-11-30 10:44:59.941408963 +0000
+@@ -81,3 +81,20 @@
+ RECORDINGS_S3_ENDPOINT=
+ RECORDINGS_S3_ACCESS_KEY=
+ RECORDINGS_S3_SECRET_KEY=
++
++# =====================================================
++# LOCAL HUGGING FACE STT/TTS (AI4Bharat) - replaces Sarvam STT/TTS
++# =====================================================
++# STT_PROVIDER=hf_indic        # IndicConformer (NeMo), one checkpoint per language
++# TTS_PROVIDER=hf_indic        # ai4bharat/indic-parler-tts
++# HF_TOKEN=hf_xxx              # needed for the gated IndicConformer repos
++# MULTI_STT_LANGUAGE=ta-IN     # ta-IN | kn-IN | ml-IN | hi-IN ... picks the STT checkpoint
++# MULTI_TTS_LANGUAGE_CODE=ta-IN
++# HF_TTS_SPEAKER=Jaya          # Indic Parler-TTS speaker name (see model card); NOT a Sarvam voice
++# HF_STT_DECODER=rnnt          # rnnt (accurate) | ctc (faster)
++# HF_STT_ENDPOINT_MS=500
++# HF_DEVICE=cuda:0             # default: auto
++# HF_TTS_DTYPE=auto            # auto = bf16 on CUDA, fp32 on CPU
++# HF_MAX_CONCURRENT_STT=2
++# HF_MAX_CONCURRENT_TTS=1
++# Translator stays on Sarvam Mayura (TRANSLATOR_API_KEY / TRANSLATOR_MODEL) unless replaced separately.
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/agent.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/agent.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/agent.py	2026-11-28 06:14:30.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/agent.py	2026-11-30 10:44:14.140733113 +0000
+@@ -74,6 +74,7 @@
+     OPENROUTER_MODEL,
+ )
+ from controllers.agentVoiceController import prewarm_worker_resources
++from asterisk.hf_engines import is_hf_provider
+ from controllers.global_monitor_fsm import start_global_monitor, global_monitor_running
+ from database.db import run_startup_check
+ from goals.email_approval import start_email_approval_daemon
+@@ -92,10 +93,12 @@
+         missing.append("ARI_USER")
+     if not ARI_PASSWORD:
+         missing.append("ARI_PASSWORD")
+-    if not (MULTI_STT_API_KEY or STT_API_KEY or DEEPGRAM_API_KEY):
++    if not is_hf_provider(STT_PROVIDER) and not (MULTI_STT_API_KEY or STT_API_KEY or DEEPGRAM_API_KEY):
+         missing.append("MULTI_STT_API_KEY (or STT_API_KEY / DEEPGRAM_API_KEY)")
+ 
+-    if TTS_PROVIDER in ("sarvam", "multi", "multilingual"):
++    if is_hf_provider(TTS_PROVIDER):
++        pass  # local Hugging Face Indic Parler-TTS: no API key needed (HF_TOKEN only for gated STT repos)
++    elif TTS_PROVIDER in ("sarvam", "multi", "multilingual"):
+         if not (MULTI_TTS_API_KEY or SARVAM_API_KEY):
+             missing.append("MULTI_TTS_API_KEY (or SARVAM_API_KEY)")
+     else:
+@@ -114,7 +117,7 @@
+     elif LLM_PROVIDER == "local":
+         llm_info = f"local ollama ({OLLAMA_MODEL})"
+ 
+-    speaker_info = f" | Speaker={MULTI_TTS_SPEAKER} | Pace={MULTI_TTS_PACE}" if TTS_PROVIDER in ("sarvam", "multi", "multilingual") else ""
++    speaker_info = f" | Speaker={MULTI_TTS_SPEAKER} | Pace={MULTI_TTS_PACE}" if (TTS_PROVIDER in ("sarvam", "multi", "multilingual") or is_hf_provider(TTS_PROVIDER)) else ""
+     logger.info("⚙️ Telephony Configuration Validated:")
+     logger.info(f"   • ARI URL:        {ARI_URL} (App: {ARI_APP_NAME})")
+     logger.info(f"   • AudioSocket:    {AST_BRIDGE_HOST}:{AST_BRIDGE_PORT} (Advertised: {AST_BRIDGE_ADVERTISE_HOST})")
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_engines.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_engines.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_engines.py	1970-01-01 00:00:00.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_engines.py	2026-11-30 10:43:44.886925365 +0000
+@@ -0,0 +1,224 @@
++"""
++hr_voice_agent/asterisk/hf_engines.py
++
++Process-wide Hugging Face model holders (AI4Bharat Indic STT + Indic Parler-TTS)
++================================================================================
++These models are large, so they are loaded ONCE per process (not once per call)
++and shared by every VoiceSession. Models are pulled straight from the Hugging Face
++Hub with ``from_pretrained`` and cached in ~/.cache/huggingface - no manual download.
++
++Inference is serialized through a small semaphore so 30 simultaneous calls do not
++all hit the GPU at once (tune with HF_MAX_CONCURRENT_STT / HF_MAX_CONCURRENT_TTS).
++
++Heavy imports (torch / nemo / parler_tts) happen lazily inside the loaders so that
++importing this module is free when the provider is not "hf_indic".
++"""
++from __future__ import annotations
++
++import asyncio
++import logging
++import os
++import threading
++from typing import Any, Dict, Optional, Tuple
++
++import numpy as np
++
++logger = logging.getLogger("asterisk.hf_engines")
++
++HF_PROVIDER_NAMES = ("hf", "hf_indic", "huggingface")
++
++# IndicConformer: one hybrid CTC/RNNT checkpoint per language.
++STT_MODEL_TEMPLATE = "ai4bharat/indicconformer_stt_{lang}_hybrid_ctc_rnnt_large"
++TTS_MODEL_ID = "ai4bharat/indic-parler-tts"
++
++# Default Indic Parler-TTS speakers per language (check the model card for the full list).
++DEFAULT_SPEAKERS = {
++    "ta": "Jaya",
++    "kn": "Anu",
++    "ml": "Anjali",
++    "hi": "Rohit",
++    "te": "Lalitha",
++    "mr": "Sanjay",
++    "bn": "Aditi",
++    "gu": "Neha",
++    "en": "Mary",
++}
++
++
++def is_hf_provider(name: Optional[str]) -> bool:
++    return (name or "").strip().lower() in HF_PROVIDER_NAMES
++
++
++def short_lang(code: Optional[str]) -> str:
++    """'ta-IN' / 'ta' / 'TA' -> 'ta'."""
++    return (code or "ta").strip().lower().split("-")[0].split("_")[0] or "ta"
++
++
++def _pick_device() -> str:
++    forced = os.getenv("HF_DEVICE", "").strip()
++    if forced:
++        return forced
++    try:
++        import torch
++        return "cuda:0" if torch.cuda.is_available() else "cpu"
++    except Exception:
++        return "cpu"
++
++
++DEVICE = None  # resolved lazily so torch isn't imported at module import time
++
++_lock = threading.Lock()
++_stt_models: Dict[str, Any] = {}
++_tts_bundle: Optional[Tuple[Any, Any, Any]] = None
++
++# asyncio semaphores must be created inside a running loop -> lazy
++_stt_sem: Optional[asyncio.Semaphore] = None
++_tts_sem: Optional[asyncio.Semaphore] = None
++
++
++def get_device() -> str:
++    global DEVICE
++    if DEVICE is None:
++        DEVICE = _pick_device()
++    return DEVICE
++
++
++def stt_semaphore() -> asyncio.Semaphore:
++    global _stt_sem
++    if _stt_sem is None:
++        _stt_sem = asyncio.Semaphore(int(os.getenv("HF_MAX_CONCURRENT_STT", "2")))
++    return _stt_sem
++
++
++def tts_semaphore() -> asyncio.Semaphore:
++    global _tts_sem
++    if _tts_sem is None:
++        _tts_sem = asyncio.Semaphore(int(os.getenv("HF_MAX_CONCURRENT_TTS", "1")))
++    return _tts_sem
++
++
++# --------------------------------------------------------------------- STT
++def get_stt_model(lang: str):
++    """Load (once) and return the IndicConformer NeMo model for `lang` ('ta', 'kn', 'ml', ...)."""
++    lang = short_lang(lang)
++    with _lock:
++        if lang in _stt_models:
++            return _stt_models[lang]
++
++        import nemo.collections.asr as nemo_asr  # heavy import
++
++        model_id = os.getenv("HF_STT_MODEL") or STT_MODEL_TEMPLATE.format(lang=lang)
++        token = os.getenv("HF_TOKEN")
++        if token:
++            # gated repos: make sure the Hub client is authenticated
++            from huggingface_hub import login
++            login(token=token, add_to_git_credential=False)
++
++        logger.info(f"⏳ [HF STT] Loading {model_id} on {get_device()} ...")
++        model = nemo_asr.models.ASRModel.from_pretrained(model_id)
++        model = model.to(get_device()).eval()
++
++        decoder = os.getenv("HF_STT_DECODER", "rnnt").strip().lower()  # "rnnt" (accurate) or "ctc" (fast)
++        try:
++            model.cur_decoder = decoder
++        except Exception:
++            pass
++        try:
++            model.change_decoding_strategy(decoder_type=decoder)
++        except Exception as e:
++            logger.debug(f"[HF STT] change_decoding_strategy skipped: {e}")
++
++        _stt_models[lang] = model
++        logger.info(f"✅ [HF STT] {model_id} ready (decoder={decoder}).")
++        return model
++
++
++def transcribe_wav_file(path: str, lang: str) -> str:
++    """Blocking transcription of a 16 kHz mono wav file. Run in an executor."""
++    model = get_stt_model(lang)
++    out = model.transcribe([path], batch_size=1)
++    # NeMo versions differ: list[str] | list[Hypothesis] | (best, all) tuple
++    if isinstance(out, tuple):
++        out = out[0]
++    first = out[0] if out else ""
++    if isinstance(first, (list, tuple)):  # some hybrid builds nest again
++        first = first[0] if first else ""
++    return (getattr(first, "text", first) or "").strip()
++
++
++# --------------------------------------------------------------------- TTS
++def get_tts_bundle():
++    """Load (once) Indic Parler-TTS. Returns (model, prompt_tokenizer, description_tokenizer)."""
++    global _tts_bundle
++    with _lock:
++        if _tts_bundle is not None:
++            return _tts_bundle
++
++        import torch
++        from parler_tts import ParlerTTSForConditionalGeneration
++        from transformers import AutoTokenizer
++
++        device = get_device()
++        dtype_name = os.getenv("HF_TTS_DTYPE", "auto").strip().lower()
++        if dtype_name == "auto":
++            dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
++        else:
++            dtype = {"fp32": torch.float32, "float32": torch.float32,
++                     "fp16": torch.float16, "float16": torch.float16,
++                     "bf16": torch.bfloat16, "bfloat16": torch.bfloat16}.get(dtype_name, torch.float32)
++
++        model_id = os.getenv("HF_TTS_MODEL", TTS_MODEL_ID)
++        logger.info(f"⏳ [HF TTS] Loading {model_id} on {device} ({dtype}) ...")
++        model = ParlerTTSForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype).to(device)
++        model.eval()
++        # Indic Parler-TTS uses TWO tokenizers: one for the prompt, one for the description.
++        prompt_tok = AutoTokenizer.from_pretrained(model_id)
++        desc_tok = AutoTokenizer.from_pretrained(model.config.text_encoder._name_or_path)
++
++        _tts_bundle = (model, prompt_tok, desc_tok)
++        logger.info(f"✅ [HF TTS] {model_id} ready (sampling_rate={model.config.sampling_rate}).")
++        return _tts_bundle
++
++
++def build_description(speaker: str, pace: str = "moderate") -> str:
++    return (
++        f"{speaker}'s voice is clear and natural with a {pace} speed and pitch, "
++        f"slightly expressive. The recording is of very high quality, very close up, "
++        f"with almost no background noise."
++    )
++
++
++def synthesize_blocking(text: str, speaker: str, pace: str = "moderate") -> Tuple[np.ndarray, int]:
++    """Blocking synthesis. Returns (float32 mono audio, model sampling rate). Run in an executor."""
++    import torch
++
++    model, prompt_tok, desc_tok = get_tts_bundle()
++    device = get_device()
++    desc = desc_tok(build_description(speaker, pace), return_tensors="pt").to(device)
++    prompt = prompt_tok(text, return_tensors="pt").to(device)
++
++    # Fixed seed -> the same speaker sounds the same from sentence to sentence.
++    seed = int(os.getenv("HF_TTS_SEED", "0"))
++    torch.manual_seed(seed)
++    with torch.inference_mode():
++        gen = model.generate(
++            input_ids=desc.input_ids,
++            attention_mask=desc.attention_mask,
++            prompt_input_ids=prompt.input_ids,
++            prompt_attention_mask=prompt.attention_mask,
++        )
++    audio = gen.float().cpu().numpy().squeeze()
++    return audio.astype(np.float32), int(model.config.sampling_rate)
++
++
++# ------------------------------------------------------------------ warmup
++def warmup(lang: str = "ta", stt: bool = True, tts: bool = True) -> None:
++    """Blocking. Call once at process start so the first caller doesn't pay the load time."""
++    if stt:
++        get_stt_model(lang)
++    if tts:
++        get_tts_bundle()
++        try:  # one tiny generation warms CUDA kernels
++            synthesize_blocking("ok", DEFAULT_SPEAKERS.get(short_lang(lang), "Jaya"))
++        except Exception as e:
++            logger.warning(f"[HF TTS] warm-up synthesis skipped: {e}")
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_stt.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_stt.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_stt.py	1970-01-01 00:00:00.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/hf_stt.py	2026-11-30 10:43:44.887731855 +0000
+@@ -0,0 +1,164 @@
++"""
++hr_voice_agent/asterisk/hf_stt.py
++
++Local AI4Bharat IndicConformer STT (Hugging Face / NeMo)
++========================================================
++Drop-in replacement for SarvamStreamingSTT: same constructor callbacks, same
++start() / send_audio() / close() interface, same client-side energy VAD and
++endpointing. The difference is that a finished utterance is transcribed locally
++by IndicConformer instead of being sent to a cloud WebSocket.
++
++IndicConformer is an offline (non-streaming) model, so we decode one utterance at a
++time after the caller pauses - exactly like the Sarvam client above did.
++"""
++from __future__ import annotations
++
++import asyncio
++import logging
++import os
++import tempfile
++import time
++import wave
++from typing import Callable, Optional, Set
++
++import numpy as np
++
++from asterisk import hf_engines
++from audio.resample import resample_pcm
++
++logger = logging.getLogger("asterisk.hf_stt")
++
++
++class HFIndicConformerSTT:
++    def __init__(
++        self,
++        sample_rate: int = 8000,
++        language: str = "ta-IN",
++        endpointing_ms: Optional[int] = None,
++        on_speech_started: Optional[Callable[[], None]] = None,
++        on_speech_final: Optional[Callable[[str], None]] = None,
++        on_interim: Optional[Callable[[str], None]] = None,
++        **_ignored,  # api_key / model kwargs are accepted and ignored for call-site parity
++    ) -> None:
++        self.sample_rate = sample_rate
++        self.lang = hf_engines.short_lang(language)
++        self.endpointing_ms = endpointing_ms or int(os.getenv("HF_STT_ENDPOINT_MS", "500"))
++        # Offline model => decode whole utterances. Hard cap protects against endless speech/noise.
++        self.max_utterance_s = float(os.getenv("HF_STT_MAX_UTTERANCE_S", "12"))
++        self.vad_threshold = float(os.getenv("HF_STT_VAD_RMS", "500"))
++        self.min_utterance_s = 0.25
++
++        self.on_speech_started = on_speech_started
++        self.on_speech_final = on_speech_final
++        self.on_interim = on_interim
++
++        self._running = False
++        self._audio_buffer = bytearray()
++        self._is_speaking = False
++        self._speech_frames = 0
++        self._silence_frames = 0
++        self._tasks: Set[asyncio.Task] = set()
++        self.last_stt_latency_ms: float = 0.0
++
++    # ------------------------------------------------------------ lifecycle
++    async def start(self) -> None:
++        if self._running:
++            return
++        self._running = True
++        # Normally already loaded by warm-up at process start; this is a safety net.
++        loop = asyncio.get_running_loop()
++        await loop.run_in_executor(None, hf_engines.get_stt_model, self.lang)
++        logger.info(f"🎙️ [HF STT] Ready (lang={self.lang}, endpointing={self.endpointing_ms}ms)")
++
++    async def close(self) -> None:
++        self._running = False
++        for t in list(self._tasks):
++            if not t.done():
++                t.cancel()
++        self._tasks.clear()
++        logger.info("🔌 [HF STT] Closed.")
++
++    # ------------------------------------------------------------ audio in
++    async def send_audio(self, pcm_bytes: bytes) -> None:
++        """Receives a 20 ms 8 kHz slin frame from Asterisk; tracks VAD; flushes finished utterances."""
++        if not self._running or len(pcm_bytes) < 2:
++            return
++
++        samples = np.frombuffer(pcm_bytes, dtype=np.int16)
++        rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) if len(samples) else 0.0
++        frame_ms = len(samples) * 1000.0 / self.sample_rate
++
++        if rms > self.vad_threshold:
++            self._speech_frames += 1
++            self._silence_frames = 0
++            if not self._is_speaking and self._speech_frames >= 2:
++                self._is_speaking = True
++                self._fire(self.on_speech_started)
++        elif self._is_speaking:
++            self._silence_frames += 1
++        else:
++            # rolling 300 ms pre-roll while idle (keeps the first syllable, avoids buffering silence)
++            max_pre_roll = int(self.sample_rate * 2 * 0.3)
++            if len(self._audio_buffer) > max_pre_roll:
++                self._audio_buffer = bytearray(self._audio_buffer[-max_pre_roll:])
++            self._speech_frames = 0
++
++        self._audio_buffer.extend(pcm_bytes)
++
++        dur_s = len(self._audio_buffer) / (self.sample_rate * 2)
++        silence_ms = self._silence_frames * frame_ms
++        should_flush = self._is_speaking and (
++            silence_ms >= self.endpointing_ms or dur_s >= self.max_utterance_s
++        )
++        if should_flush and dur_s >= self.min_utterance_s:
++            buf = bytes(self._audio_buffer)
++            self._audio_buffer.clear()
++            self._is_speaking = False
++            self._speech_frames = 0
++            self._silence_frames = 0
++            task = asyncio.create_task(self._transcribe_chunk(buf), name="HFSTTDecode")
++            self._tasks.add(task)
++            task.add_done_callback(self._tasks.discard)
++
++    # ------------------------------------------------------------ decode
++    async def _transcribe_chunk(self, pcm_8k: bytes) -> None:
++        t0 = time.perf_counter()
++        dur_s = len(pcm_8k) / (self.sample_rate * 2)
++        logger.info(f"🎙️ [HF STT Decoding] {dur_s:.2f}s of audio...")
++        try:
++            pcm_16k = resample_pcm(pcm_8k, self.sample_rate, 16000)
++            async with hf_engines.stt_semaphore():
++                loop = asyncio.get_running_loop()
++                text = await loop.run_in_executor(None, self._decode_blocking, pcm_16k)
++        except asyncio.CancelledError:
++            return
++        except Exception as e:
++            logger.error(f"❌ [HF STT] Decode failed: {e}", exc_info=True)
++            return
++
++        if not self._running or not text:
++            return
++        self.last_stt_latency_ms = (time.perf_counter() - t0) * 1000
++        logger.info(f"🎯 [HF STT Final]: '{text}' (stt_latency={self.last_stt_latency_ms:.1f}ms)")
++        self._fire(self.on_speech_final, text)
++
++    def _decode_blocking(self, pcm_16k: bytes) -> str:
++        with tempfile.NamedTemporaryFile(suffix=".wav") as f:
++            with wave.open(f.name, "wb") as wf:
++                wf.setnchannels(1)
++                wf.setsampwidth(2)
++                wf.setframerate(16000)
++                wf.writeframes(pcm_16k)
++            return hf_engines.transcribe_wav_file(f.name, self.lang)
++
++    # ------------------------------------------------------------ helpers
++    @staticmethod
++    def _fire(cb, *args) -> None:
++        if not cb:
++            return
++        try:
++            res = cb(*args)
++            if asyncio.iscoroutine(res):
++                asyncio.create_task(res)
++        except Exception as ex:
++            logger.warning(f"HF STT callback error: {ex}")
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/server.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/server.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/server.py	2026-11-28 06:14:30.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/server.py	2026-11-30 10:44:14.140962228 +0000
+@@ -87,6 +87,19 @@
+         except Exception:
+             logger.exception("Worker prewarm completed with warnings (continuing).")
+ 
++        # Load local Hugging Face STT/TTS models ONCE (they are large; never per call)
++        try:
++            from asterisk import hf_engines
++            from config import STT_PROVIDER, TTS_PROVIDER, MULTI_STT_LANGUAGE
++            use_stt, use_tts = hf_engines.is_hf_provider(STT_PROVIDER), hf_engines.is_hf_provider(TTS_PROVIDER)
++            if use_stt or use_tts:
++                logger.info("⏳ Loading local Hugging Face STT/TTS models (first run downloads them)...")
++                await asyncio.get_running_loop().run_in_executor(
++                    None, lambda: hf_engines.warmup(MULTI_STT_LANGUAGE or "ta", stt=use_stt, tts=use_tts)
++                )
++        except Exception:
++            logger.exception("HF model warm-up failed (calls will retry loading lazily).")
++
+         # Start email approval daemon for manager leave workflows
+         try:
+             start_email_approval_daemon(poll_interval=15)
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/tts_client.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/tts_client.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/tts_client.py	2026-11-28 06:14:30.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/tts_client.py	2026-11-30 10:44:00.407472648 +0000
+@@ -14,15 +14,19 @@
+ import base64
+ import io
+ import logging
++import os
+ import re
+ import time
+ import urllib.parse
+ import wave
+-from typing import Optional, AsyncGenerator
++from typing import Callable, Optional, AsyncGenerator
+ 
+ import aiohttp
++import numpy as np
+ 
+ from asterisk.audiosocket import AudioSocketWriterQueue
++from asterisk import hf_engines
++from audio.resample import resample_pcm
+ 
+ logger = logging.getLogger("asterisk.tts")
+ 
+@@ -150,13 +154,15 @@
+     async def speak_text(self, text: str) -> None:
+         """
+         Synthesizes a complete text string and feeds audio frames to Asterisk.
+-        Delegates to Multilingual (Sarvam AI) or Deepgram based on configured provider.
++        Delegates to local Hugging Face Indic Parler-TTS, Sarvam AI or Deepgram based on configured provider.
+         """
+         cleaned = clean_tts_text(text)
+         if not cleaned:
+             return
+ 
+-        if self.provider in ("sarvam", "multi", "multilingual") and self.sarvam_api_key:
++        if hf_engines.is_hf_provider(self.provider):
++            await self._speak_hf(cleaned)
++        elif self.provider in ("sarvam", "multi", "multilingual") and self.sarvam_api_key:
+             await self._speak_sarvam(cleaned)
+         else:
+             await self._speak_deepgram(cleaned)
+@@ -235,6 +241,60 @@
+             finally:
+                 self._current_task = None
+ 
++    async def _speak_hf(self, text: str) -> None:
++        """Synthesizes text locally with AI4Bharat Indic Parler-TTS into 8000 Hz 16-bit PCM."""
++        self._cancelled = False
++        lang = hf_engines.short_lang(self.sarvam_language_code)
++        speaker = os.getenv("HF_TTS_SPEAKER") or hf_engines.DEFAULT_SPEAKERS.get(lang, "Jaya")
++        pace = os.getenv("HF_TTS_PACE_WORD", "moderate")  # slow | moderate | fast
++
++        # Parler-TTS degrades on very long inputs; keep chunks sentence-sized.
++        for chunk in chunk_text_for_sarvam(text, max_chars=int(os.getenv("HF_TTS_MAX_CHARS", "300"))):
++            if self._cancelled:
++                break
++            try:
++                t0 = time.perf_counter()
++                logger.info(f"🔊 [HF TTS Synthesizing ({lang}/{speaker})]: '{chunk[:60]}'...")
++                self._current_task = asyncio.current_task()
++                loop = asyncio.get_running_loop()
++                async with hf_engines.tts_semaphore():
++                    if self._cancelled:  # barge-in while we were queued
++                        break
++                    audio, model_sr = await loop.run_in_executor(
++                        None, hf_engines.synthesize_blocking, chunk, speaker, pace
++                    )
++                if self._cancelled:
++                    break
++
++                pcm16 = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
++                pcm_data = resample_pcm(pcm16, model_sr, self.sample_rate)
++
++                self.last_tts_duration_ms = (time.perf_counter() - t0) * 1000
++                logger.info(
++                    f"🔊 [HF TTS Synthesized in {self.last_tts_duration_ms:.1f}ms ({lang})]: {len(pcm_data)} bytes"
++                )
++                if self.on_first_audio_chunk is not None:
++                    try:
++                        self.on_first_audio_chunk()
++                    except Exception:
++                        pass
++
++                frame = int(self.sample_rate * 2 * 0.02)  # 20 ms
++                for i in range(0, len(pcm_data), frame):
++                    if self._cancelled:
++                        break
++                    self.audio_queue.enqueue_pcm(pcm_data[i : i + frame])
++                if not self._cancelled:
++                    self.audio_queue.flush()
++
++            except asyncio.CancelledError:
++                self._cancelled = True
++                break
++            except Exception as e:
++                logger.error(f"❌ [HF TTS Exception]: {e}", exc_info=True)
++            finally:
++                self._current_task = None
++
+     async def _speak_deepgram(self, cleaned: str) -> None:
+         """Synthesizes text using Deepgram Aura API."""
+         self._cancelled = False
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/voice_session.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/voice_session.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/voice_session.py	2026-11-28 06:14:30.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/asterisk/voice_session.py	2026-11-30 10:44:14.140479088 +0000
+@@ -102,6 +102,8 @@
+ )
+ from asterisk.deepgram_stt import DeepgramStreamingSTT
+ from asterisk.sarvam_stt import SarvamStreamingSTT
++from asterisk.hf_stt import HFIndicConformerSTT
++from asterisk.hf_engines import is_hf_provider
+ from asterisk.tts_client import StreamingTTSClient
+ from asterisk.context import (
+     AsteriskJobContext,
+@@ -318,7 +320,7 @@
+         # and English LLM responses back to regional language for TTS.
+         multilingual_target = (
+             (MULTI_TTS_LANGUAGE_CODE or SARVAM_LANGUAGE_CODE)
+-            if TTS_PROVIDER in ("sarvam", "multi", "multilingual")
++            if (TTS_PROVIDER in ("sarvam", "multi", "multilingual") or is_hf_provider(TTS_PROVIDER))
+             else (PRIMARY_LANGUAGE or "en")
+         )
+         self.translator = SarvamTranslator(
+@@ -523,7 +525,8 @@
+         stt_key = MULTI_STT_API_KEY or STT_API_KEY or DEEPGRAM_API_KEY or ""
+         stt_lang = MULTI_STT_LANGUAGE or STT_LANGUAGE or DEEPGRAM_LANGUAGE or "ta-IN"
+ 
+-        use_sarvam_stt = (
++        use_hf_stt = is_hf_provider(STT_PROVIDER)
++        use_sarvam_stt = (not use_hf_stt) and (
+             STT_PROVIDER in ("sarvam", "multi", "multilingual")
+             or stt_key.startswith("sk_")
+         )
+@@ -531,7 +534,16 @@
+             "saaras:v3" if use_sarvam_stt else (STT_MODEL or "nova-3")
+         )
+ 
+-        if use_sarvam_stt:
++        if use_hf_stt:
++            logger.info(f"🎙️ [VoiceSession] Using local HFIndicConformerSTT (lang={stt_lang})")
++            self.stt = HFIndicConformerSTT(
++                sample_rate=self.sample_rate,
++                language=stt_lang,
++                on_speech_started=self._on_user_speech_started,
++                on_interim=self._on_user_interim_transcript,
++                on_speech_final=self._on_user_speech_final,
++            )
++        elif use_sarvam_stt:
+             logger.info(f"🎙️ [VoiceSession] Using SarvamStreamingSTT (model={stt_model}, lang={stt_lang})")
+             self.stt = SarvamStreamingSTT(
+                 api_key=stt_key,
+@@ -584,7 +596,7 @@
+             "Please say or enter your 4-digit employee ID to get started."
+         )
+ 
+-        is_multilingual_tts = TTS_PROVIDER in ("sarvam", "multi", "multilingual")
++        is_multilingual_tts = TTS_PROVIDER in ("sarvam", "multi", "multilingual") or is_hf_provider(TTS_PROVIDER)
+         if is_multilingual_tts and is_tamil:
+             greeting = (
+                 "வணக்கம்! ஈயாக்சிஸ் மனிதவள குரல் உதவியாளருக்கு நல்வரவு. "
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/config.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/config.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/config.py	2026-11-28 06:14:30.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/config.py	2026-11-30 10:44:14.139577407 +0000
+@@ -102,6 +102,11 @@
+     SARVAM_SPEAKER   = MULTI_TTS_SPEAKER
+     SARVAM_MODEL     = MULTI_TTS_MODEL
+     SARVAM_LANGUAGE_CODE = MULTI_TTS_LANGUAGE_CODE
++    # Local Hugging Face provider (STT_PROVIDER / TTS_PROVIDER = hf_indic):
++    #   AI4Bharat IndicConformer (NeMo) for STT, Indic Parler-TTS for TTS.
++    #   Optional knobs read directly from the environment in asterisk/hf_engines.py:
++    #   HF_TOKEN, HF_DEVICE, HF_STT_MODEL, HF_STT_DECODER, HF_STT_ENDPOINT_MS, HF_STT_MAX_UTTERANCE_S,
++    #   HF_TTS_MODEL, HF_TTS_SPEAKER, HF_TTS_DTYPE, HF_MAX_CONCURRENT_STT, HF_MAX_CONCURRENT_TTS
+     TRANSLATION_ENABLED  = os.getenv("TRANSLATION_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+     PRIMARY_LANGUAGE     = os.getenv("PRIMARY_LANGUAGE") or (MULTI_STT_LANGUAGE[:2] if MULTI_STT_LANGUAGE else "ta")
+  
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/requirements-hf.txt /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/requirements-hf.txt
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/requirements-hf.txt	1970-01-01 00:00:00.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/requirements-hf.txt	2026-11-30 10:44:59.948547542 +0000
+@@ -0,0 +1,7 @@
++# Extra dependencies for the local Hugging Face provider (STT_PROVIDER/TTS_PROVIDER=hf_indic).
++# Install AFTER requirements.txt, ideally in a fresh venv (NeMo and parler-tts pin different transformers versions).
++torch            # use the CUDA build for your driver: https://pytorch.org/get-started/locally/
++huggingface_hub
++nemo_toolkit[asr]          # IndicConformer
++git+https://github.com/huggingface/parler-tts.git   # Indic Parler-TTS
++soxr                       # high-quality resampler used by audio/resample.py (44.1 kHz TTS -> 8 kHz)
+diff -ruN '--exclude=__pycache__' /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/tests/test_hf_indic.py /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/tests/test_hf_indic.py
+--- /tmp/orig/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/tests/test_hf_indic.py	1970-01-01 00:00:00.000000000 +0000
++++ /home/claude/cb/AgenticHRVoiceBot-multilingual-stt-tts-testing/hr_voice_agent_asterisk_pipeline/tests/test_hf_indic.py	2026-11-30 10:44:36.182837334 +0000
+@@ -0,0 +1,131 @@
++"""
++tests/test_hf_indic.py
++
++Offline tests for the local Hugging Face provider (no GPU / no model download needed):
++the heavy model calls in asterisk.hf_engines are replaced with fakes, so this verifies
++the *integration* (VAD -> endpointing -> callback, TTS -> 8 kHz 20 ms frames, barge-in).
++
++Run:  python tests/test_hf_indic.py     (or: pytest tests/test_hf_indic.py)
++"""
++import asyncio
++import sys
++import types
++from pathlib import Path
++
++import numpy as np
++
++BASE_DIR = Path(__file__).resolve().parent.parent
++if str(BASE_DIR) not in sys.path:
++    sys.path.insert(0, str(BASE_DIR))
++
++try:  # tts_client imports aiohttp at module level; not needed for these tests
++    import aiohttp  # noqa: F401
++except ImportError:
++    sys.modules["aiohttp"] = types.ModuleType("aiohttp")
++
++from asterisk import hf_engines  # noqa: E402
++from asterisk.hf_stt import HFIndicConformerSTT  # noqa: E402
++from asterisk.tts_client import StreamingTTSClient  # noqa: E402
++
++
++def _frame(amp: int, n: int = 160) -> bytes:
++    """20 ms of 8 kHz audio (160 samples)."""
++    t = np.arange(n)
++    return (amp * np.sin(2 * np.pi * 300 * t / 8000)).astype(np.int16).tobytes()
++
++
++def test_provider_helpers():
++    assert hf_engines.is_hf_provider("hf_indic")
++    assert hf_engines.is_hf_provider(" HuggingFace ")
++    assert not hf_engines.is_hf_provider("sarvam")
++    assert hf_engines.short_lang("ta-IN") == "ta"
++    assert hf_engines.short_lang("KN") == "kn"
++
++
++async def _stt_flow():
++    seen_final, started = [], []
++    decoded_lengths = []
++
++    def fake_transcribe(path, lang):
++        import wave
++        with wave.open(path, "rb") as wf:
++            assert wf.getframerate() == 16000 and wf.getnchannels() == 1
++            decoded_lengths.append(wf.getnframes() / 16000)
++        return f"வணக்கம் ({lang})"
++
++    hf_engines.get_stt_model = lambda lang: object()
++    hf_engines.transcribe_wav_file = fake_transcribe
++
++    stt = HFIndicConformerSTT(
++        sample_rate=8000, language="ta-IN", endpointing_ms=400,
++        on_speech_started=lambda: started.append(1),
++        on_speech_final=lambda t: seen_final.append(t),
++    )
++    await stt.start()
++    for _ in range(25):                      # 0.5 s silence before the call starts
++        await stt.send_audio(_frame(0))
++    for _ in range(50):                      # 1.0 s of speech
++        await stt.send_audio(_frame(4000))
++    for _ in range(30):                      # 0.6 s of silence -> endpoint
++        await stt.send_audio(_frame(0))
++    await asyncio.sleep(0.3)                 # let the executor finish
++    await stt.close()
++
++    assert started, "speech-start callback never fired"
++    assert seen_final == ["வணக்கம் (ta)"], seen_final
++    # 1.0 s speech + ~0.3 s pre-roll + ~0.4 s trailing silence => roughly 1.3-1.9 s decoded
++    assert 1.0 < decoded_lengths[0] < 2.3, decoded_lengths
++
++
++def test_stt_vad_endpointing_and_16k_wav():
++    asyncio.run(_stt_flow())
++
++
++class _FakeQueue:
++    def __init__(self):
++        self.frames, self.flushed, self.interrupted = [], 0, False
++
++    def enqueue_pcm(self, b): self.frames.append(b)
++    def flush(self): self.flushed += 1
++    def interrupt(self): self.interrupted = True
++    async def wait_for_playout(self, timeout=None): return True
++
++
++async def _tts_flow():
++    def fake_synth(text, speaker, pace="moderate"):
++        sr = 44100
++        t = np.arange(int(sr * 0.5)) / sr
++        return (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sr
++
++    hf_engines.synthesize_blocking = fake_synth
++    q = _FakeQueue()
++    tts = StreamingTTSClient(
++        api_key="", audio_queue=q, sample_rate=8000, provider="hf_indic",
++        multi_tts_language_code="ta-IN",
++    )
++    first = []
++    tts.on_first_audio_chunk = lambda: first.append(1)
++    await tts.speak_text("வணக்கம். நான் உங்களுக்கு எப்படி உதவ முடியும்?")
++
++    assert first, "on_first_audio_chunk not fired"
++    assert q.flushed >= 1
++    assert all(len(f) <= 320 for f in q.frames)              # <= 20 ms @ 8 kHz 16-bit
++    total_s = sum(len(f) for f in q.frames) / (8000 * 2)
++    assert 0.45 < total_s < 1.2, total_s                      # ~0.5 s per chunk, 1-2 chunks
++
++    # barge-in: cancelled flag stops further output
++    q2 = _FakeQueue()
++    tts2 = StreamingTTSClient(api_key="", audio_queue=q2, sample_rate=8000, provider="hf_indic")
++    tts2.interrupt()
++    assert q2.interrupted
++
++
++def test_tts_resample_and_framing():
++    asyncio.run(_tts_flow())
++
++
++if __name__ == "__main__":
++    test_provider_helpers()
++    test_stt_vad_endpointing_and_16k_wav()
++    test_tts_resample_and_framing()
++    print("✅ all HF provider offline tests passed")

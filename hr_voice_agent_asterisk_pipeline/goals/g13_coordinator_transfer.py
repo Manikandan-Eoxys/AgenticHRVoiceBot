@@ -120,9 +120,14 @@ class CoordinatorTransferService(GoalService):
         )
 
     @function_tool
-    async def end_call(self, context: RunContext) -> None:
+    async def end_call(self, context: RunContext) -> str:
         """Terminates and hangs up the phone call after saying goodbye."""
         self.log_action("end_call")
+        telephony_session = getattr(context, "session", None)
+        if telephony_session and hasattr(telephony_session, "hangup"):
+            logger.info("📴 [end_call] Asterisk telephony session confirmed. Session handles farewell playout, cut tone, and ARI hangup.")
+            return "Call termination confirmed. Deliver your warm, concise spoken closing to the caller now (e.g. 'Thank you for calling HR. Have a great day!')."
+
         await context.wait_for_playout()
         if self.job_ctx and getattr(self.job_ctx, "room", None):
             try:
@@ -134,3 +139,4 @@ class CoordinatorTransferService(GoalService):
                 await self.job_ctx.disconnect()
             except Exception as e:
                 logger.debug(f"[Hangup] Cleanup error (safe to ignore): {e}")
+        return "Call disconnected."

@@ -57,3 +57,12 @@ backup/
 
 # Ollama runtime libraries - do not commit
 hr_voice_agent/bin/lib/ollama/
+
+
+# Local ML models (do not commit)
+models/
+IndicParlerTTS/
+*.nemo
+*.safetensors
+*.onnx
+

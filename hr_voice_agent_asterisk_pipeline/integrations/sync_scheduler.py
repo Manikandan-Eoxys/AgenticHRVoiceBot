@@ -272,6 +272,16 @@ def _sync_to_sql():
 def start_scheduler():
     """Start the APScheduler background sync jobs."""
     global _scheduler
+
+    # Silence verbose APScheduler job execution logs
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
+
+    # Allow disabling IFS / SQL external sync completely
+    enable_sync = getattr(Config, "ENABLE_EXTERNAL_SYNC", False)
+    if not enable_sync:
+        logger.debug("[SyncScheduler] External IFS Cloud and SQL Server sync disabled (ENABLE_EXTERNAL_SYNC=false).")
+        return
+
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
     except ImportError:

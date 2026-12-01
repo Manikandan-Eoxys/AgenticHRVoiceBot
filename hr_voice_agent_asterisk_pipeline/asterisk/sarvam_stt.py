@@ -82,12 +82,15 @@ class SarvamStreamingSTT:
         self._is_speaking = False
         self._speech_frames_count = 0
         self._silence_frames_count = 0
-        self._vad_threshold = 500  # Clean margin above ~350 RMS microphone baseline noise
+        self._vad_threshold = 180  # Calibrated speech threshold (room noise is 60-110 RMS; speech is 300-1500 RMS)
         self._last_speech_time = 0.0
         self._speech_start_perf: float = 0.0
         self._last_flush_perf: float = 0.0
         self._last_dispatch_perf: float = 0.0
         self.last_stt_latency_ms: float = 0.0
+        self._pending_fallback_task: Optional[asyncio.Task] = None
+        self._last_dispatched_wav: Optional[bytes] = None
+        self._last_received_transcript: Optional[str] = None
 
     def _build_ws_url(self) -> str:
         params = {
@@ -151,10 +154,10 @@ class SarvamStreamingSTT:
             if self._is_speaking:
                 self._silence_frames_count += 1
             else:
-                # Maintain a rolling 300ms pre-roll buffer during silence.
-                # Crucial fix: prevents accumulating 30s of dead silence during agent greeting/speech
-                # which previously caused the caller's first utterance to be cut in half or dropped!
-                max_pre_roll = int(self.sample_rate * 2 * 0.3)  # 4800 bytes @ 8kHz 16-bit
+                # Maintain a rolling 500ms pre-roll buffer during silence.
+                # Crucial fix: prevents clipped word-onsets (e.g. "ஆம்", "ஆமா", "1006")
+                # and prevents dead silence accumulation during agent speech.
+                max_pre_roll = int(self.sample_rate * 2 * 0.5)  # 8000 bytes @ 8kHz 16-bit
                 if len(self._audio_buffer) > max_pre_roll:
                     self._audio_buffer = bytearray(self._audio_buffer[-max_pre_roll:])
 
@@ -162,17 +165,18 @@ class SarvamStreamingSTT:
         self._audio_buffer.extend(pcm_bytes)
 
         # Flush buffer if:
-        # 1. User was speaking and has now paused for >= endpointing_ms, OR
-        # 2. Buffer has grown beyond 2.5 seconds (~40,000 bytes @ 8kHz 16-bit)
+        # 1. User was speaking and has now paused for >= endpointing_ms (minimum 500ms for natural pauses), OR
+        # 2. Buffer has grown beyond 3.5 seconds (~56,000 bytes @ 8kHz 16-bit)
         silence_duration_ms = self._silence_frames_count * 20  # ~20ms per Asterisk audio frame
         buffer_duration_sec = len(self._audio_buffer) / (self.sample_rate * 2)
 
+        pause_limit_ms = max(self.endpointing_ms, 500)
         should_flush = (
-            (self._is_speaking and silence_duration_ms >= self.endpointing_ms)
-            or (buffer_duration_sec >= 2.5 and self._is_speaking)
+            (self._is_speaking and silence_duration_ms >= pause_limit_ms)
+            or (buffer_duration_sec >= 3.5 and self._is_speaking)
         )
 
-        if should_flush and len(self._audio_buffer) >= 3200:  # at least 200ms
+        if should_flush and len(self._audio_buffer) >= 4800:  # at least 300ms genuine audio
             buf_to_send = bytes(self._audio_buffer)
             self._audio_buffer.clear()
             self._is_speaking = False
@@ -181,13 +185,24 @@ class SarvamStreamingSTT:
             self._last_flush_perf = now_perf
             asyncio.create_task(self._dispatch_audio_chunk(buf_to_send, dispatch_perf=now_perf))
 
+    def reset_buffer(self) -> None:
+        """Clears audio buffer and speech counters (e.g. after agent speech ends to clear acoustic reflections)."""
+        self._audio_buffer.clear()
+        self._is_speaking = False
+        self._speech_frames_count = 0
+        self._silence_frames_count = 0
+
     async def _dispatch_audio_chunk(self, pcm_8k: bytes, dispatch_perf: float = 0.0) -> None:
-        """Upsamples 8kHz linear PCM to 16kHz WAV and sends to Sarvam WebSocket."""
+        """Upsamples 8kHz linear PCM to 16kHz WAV, sends to Sarvam WebSocket with flush, and arms REST fallback."""
         if not self._ws or self._ws.closed:
             return
         self._last_dispatch_perf = dispatch_perf or time.perf_counter()
         dur_s = len(pcm_8k) / 16000.0
         logger.info(f"🎙️ [Sarvam STT Dispatching] {len(pcm_8k)} bytes ({dur_s:.2f}s audio)...")
+
+        # Cancel any previous fallback task still pending
+        if self._pending_fallback_task and not self._pending_fallback_task.done():
+            self._pending_fallback_task.cancel()
 
         try:
             arr_8k = np.frombuffer(pcm_8k, dtype=np.int16)
@@ -200,16 +215,69 @@ class SarvamStreamingSTT:
                 wf.setframerate(16000)
                 wf.writeframes(arr_16k.tobytes())
 
+            wav_bytes = bio.getvalue()
+            self._last_dispatched_wav = wav_bytes
+
             payload = {
                 "audio": {
-                    "data": base64.b64encode(bio.getvalue()).decode("ascii"),
+                    "data": base64.b64encode(wav_bytes).decode("ascii"),
                     "sample_rate": "16000",
                     "encoding": "audio/wav",
                 }
             }
             await self._ws.send_str(json.dumps(payload))
+            # Send flush signal so Sarvam WS processes the chunk immediately
+            await self._ws.send_str(json.dumps({"type": "flush"}))
+
+            # Arm automatic fast REST fallback if WebSocket does not emit transcript within 450ms
+            self._pending_fallback_task = asyncio.create_task(
+                self._rest_fallback_monitor(wav_bytes, self._last_dispatch_perf),
+                name="SarvamSTTRestFallback"
+            )
         except Exception as e:
             logger.debug(f"[Sarvam STT] Audio dispatch failed: {e}")
+
+    async def _rest_fallback_monitor(self, wav_bytes: bytes, dispatch_perf: float) -> None:
+        """Safety fallback: If Sarvam WS drops short phrase (e.g. single-word turns), query REST STT."""
+        try:
+            await asyncio.sleep(0.45)
+            # If WS has not returned a transcript for this turn yet, fire REST endpoint
+            if not self._running:
+                return
+            logger.info("⚡ [Sarvam STT] WS response taking >450ms. Triggering fast REST fallback...")
+            url = "https://api.sarvam.ai/speech-to-text"
+            headers = {"api-subscription-key": self.api_key}
+            data = aiohttp.FormData()
+            data.add_field("file", wav_bytes, filename="audio.wav", content_type="audio/wav")
+            data.add_field("model", self.model)
+            data.add_field("language_code", self.language)
+
+            if not self._session or self._session.closed:
+                return
+
+            t0 = time.perf_counter()
+            async with self._session.post(url, headers=headers, data=data, timeout=aiohttp.ClientTimeout(total=2.5)) as resp:
+                if resp.status == 200:
+                    res = await resp.json()
+                    transcript = (res.get("transcript") or "").strip()
+                    if transcript:
+                        latency_ms = (time.perf_counter() - dispatch_perf) * 1000
+                        self.last_stt_latency_ms = latency_ms
+                        logger.info(f"🎯 [Sarvam STT Final (REST fallback)]: '{transcript}' (latency={latency_ms:.1f}ms)")
+                        if self.on_speech_final:
+                            try:
+                                cb_res = self.on_speech_final(transcript)
+                                if asyncio.iscoroutine(cb_res):
+                                    asyncio.create_task(cb_res)
+                            except Exception as ex:
+                                logger.error(f"Error in on_speech_final callback: {ex}", exc_info=True)
+                else:
+                    err_txt = await resp.text()
+                    logger.debug(f"[Sarvam STT REST Fallback] HTTP {resp.status}: {err_txt}")
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.debug(f"[Sarvam STT REST Fallback error]: {e}")
 
     async def _listen_loop(self) -> None:
         """Receives transcripts from Sarvam AI WebSocket."""
@@ -232,6 +300,10 @@ class SarvamStreamingSTT:
                         payload = data.get("data", {})
                         transcript = (payload.get("transcript") or "").strip()
                         if transcript:
+                            # Cancel REST fallback task since WS answered first!
+                            if self._pending_fallback_task and not self._pending_fallback_task.done():
+                                self._pending_fallback_task.cancel()
+
                             latency_ms = (time.perf_counter() - (self._last_dispatch_perf or time.perf_counter())) * 1000
                             self.last_stt_latency_ms = latency_ms
                             logger.info(f"🎯 [Sarvam STT Final]: '{transcript}' (stt_latency={latency_ms:.1f}ms)")

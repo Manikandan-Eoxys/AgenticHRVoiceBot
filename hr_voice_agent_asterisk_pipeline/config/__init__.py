@@ -21,6 +21,10 @@ if _cfg_path.exists():
                 globals()[_attr] = getattr(_mod, _attr)
 
 # Explicit fallback module-level bindings for static type analyzers (Pyrefly/mypy)
+GEMINI_API_KEY: Optional[str] = globals().get("GEMINI_API_KEY", None)
+GEMINI_MODEL: str = globals().get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GROQ_API_KEY: Optional[str] = globals().get("GROQ_API_KEY", None)
+GROQ_MODEL: str = globals().get("GROQ_MODEL", "openai/gpt-oss-120b")
 OPENROUTER_API_KEY: Optional[str] = globals().get("OPENROUTER_API_KEY", None)
 OPENROUTER_MODEL: str = globals().get("OPENROUTER_MODEL", "qwen/qwen-2.5-72b-instruct")
 MULTI_STT_API_KEY: Optional[str] = globals().get("MULTI_STT_API_KEY", None)

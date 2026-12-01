@@ -748,7 +748,9 @@ class AsteriskVoiceController:
     def _build_engines(self) -> None:
         use_cloud = os.getenv("USE_CLOUD_LLM", "false").lower() in ("true", "1")
         provider = os.getenv("LLM_PROVIDER", "auto").strip().lower()
-        if provider == "groq":
+        if provider in ("gemini", "google"):
+            llm_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        elif provider == "groq":
             llm_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
         else:
             llm_model = os.getenv("ASTERISK_LLM_MODEL", os.getenv("OPENROUTER_MODEL", "qwen/qwen-2.5-72b-instruct"))

@@ -19,8 +19,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
+import struct
 import time
 import wave
 from collections import deque
@@ -68,6 +70,7 @@ from config import (
     RAG_FILLER_MODE,
     ARI_URL,
     TTS_PROVIDER,
+    BARGE_IN_ENABLED,
     SARVAM_API_KEY,
     SARVAM_SPEAKER,
     SARVAM_MODEL,
@@ -341,6 +344,8 @@ class AsteriskVoiceSession(BaseTelephonySession):
         self._last_stt_text: str = ""
         self._last_stt_time: float = 0.0
         self._stt_debounce_window: float = 2.0  # seconds
+        self._disconnecting: bool = False
+        self._greeting_in_progress: bool = True
 
         # Context compatibility layers
         self.job_ctx = AsteriskJobContext(room_name=self.room_name, caller_id=self.caller_id, on_disconnect=self.hangup)
@@ -416,12 +421,25 @@ class AsteriskVoiceSession(BaseTelephonySession):
         groq_key = (GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")).strip()
         groq_model = (GROQ_MODEL or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")).strip()
 
+        gemini_key = (os.getenv("GEMINI_API_KEY") or getattr(self, "gemini_api_key", None) or os.getenv("GOOGLE_API_KEY", "")).strip()
+        gemini_model = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+
         openrouter_key = (OPENROUTER_API_KEY or os.getenv("OPENROUTER_API_KEY", "")).strip()
         if openrouter_key == "your-openrouter-api-key":
             openrouter_key = ""
         openrouter_model = (OPENROUTER_MODEL or os.getenv("OPENROUTER_MODEL", "qwen/qwen-2.5-72b-instruct")).strip()
 
         from asterisk.llm_types import OpenAICompatibleLLM
+
+        if use_cloud and provider in ("gemini", "google") and gemini_key:
+            gemini_llm = OpenAICompatibleLLM(
+                model=gemini_model,
+                api_key=gemini_key,
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            )
+            logger.info(f"🚀 [LLM Setup] Primary: Gemini ({gemini_model}) | Fallback: Local Ollama ({OLLAMA_MODEL}) - LLM_PROVIDER=gemini")
+            self.llm = FallbackLLM(primary_llm=gemini_llm, fallback_llm=local_ollama)
+            return
 
         if use_cloud and provider == "groq" and groq_key:
             groq_llm = OpenAICompatibleLLM(
@@ -444,7 +462,16 @@ class AsteriskVoiceSession(BaseTelephonySession):
             return
 
         if use_cloud and provider == "auto":
-            if groq_key:
+            if gemini_key:
+                gemini_llm = OpenAICompatibleLLM(
+                    model=gemini_model,
+                    api_key=gemini_key,
+                    base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                )
+                logger.info(f"🚀 [LLM Setup] Primary: Gemini ({gemini_model}) | Fallback: Local Ollama ({OLLAMA_MODEL}) - LLM_PROVIDER=auto")
+                self.llm = FallbackLLM(primary_llm=gemini_llm, fallback_llm=local_ollama)
+                return
+            elif groq_key:
                 groq_llm = OpenAICompatibleLLM(
                     model=groq_model,
                     api_key=groq_key,
@@ -482,8 +509,21 @@ class AsteriskVoiceSession(BaseTelephonySession):
     def _init_recording(self) -> None:
         try:
             today_folder = self._recordings_dir / datetime.now().strftime("%d-%m-%Y")
-            time_folder = today_folder / f"User-{self.room_name}-{datetime.now().strftime('%H.%M')}"
+            today_folder.mkdir(parents=True, exist_ok=True)
+
+            # Determine next sequence number (e.g. 01_user_11.22, 02_user_12.54)
+            existing_dirs = [d.name for d in today_folder.iterdir() if d.is_dir()]
+            max_seq = 0
+            for d in existing_dirs:
+                m = re.match(r"^(\d+)_", d)
+                if m:
+                    max_seq = max(max_seq, int(m.group(1)))
+            next_seq = max_seq + 1
+
+            time_str = datetime.now().strftime("%H.%M")
+            time_folder = today_folder / f"{next_seq:02d}_user_{time_str}"
             time_folder.mkdir(parents=True, exist_ok=True)
+
             self._recording_wav_path = time_folder / "Conversation_Audio.wav"
             self._log_path = time_folder / "Conversation_log"
             self._wav_writer = wave.open(str(self._recording_wav_path), "wb")
@@ -563,49 +603,51 @@ class AsteriskVoiceSession(BaseTelephonySession):
 
     async def _play_greeting(self) -> None:
         """Plays the opening HR assistant greeting."""
-        # Wait long enough for the ARI mixing bridge to be fully established
-        # before streaming audio — 0.3s was too short; Asterisk would drop frames
-        # that arrived before the bridge channels were joined.
-        await asyncio.sleep(1.5)
-        active_lang = (
-            MULTI_STT_LANGUAGE
-            or STT_LANGUAGE
-            or DEEPGRAM_LANGUAGE
-            or MULTI_TTS_LANGUAGE_CODE
-            or SARVAM_LANGUAGE_CODE
-            or PRIMARY_LANGUAGE
-            or ""
-        ).lower()
-        is_tamil = active_lang.startswith("ta")
-        is_kannada = active_lang.startswith("kn")
-
-        english_context = (
-            "Hello! Welcome to Eoxys HR voice assistant. "
-            "Please say or enter your 4-digit employee ID to get started."
-        )
-
-        is_multilingual_tts = TTS_PROVIDER in ("sarvam", "multi", "multilingual")
-        if is_multilingual_tts and is_tamil:
-            greeting = (
-                "வணக்கம்! ஈயாக்சிஸ் மனிதவள குரல் உதவியாளருக்கு நல்வரவு. "
-                "தொடர உங்கள் நான்கு இலக்க பணியாளர் அடையாள எண்ணைக் கூறவும்."
-            )
-        elif is_multilingual_tts and is_kannada:
-            greeting = (
-                "ನಮಸ್ಕಾರ! ಇಆಕ್ಸಿಸ್ ಎಚ್ಆರ್ ವಾಯ್ಸ್ ಅಸಿಸ್ಟೆಂಟ್‌ಗೆ ಸುಸ್ವಾಗತ. "
-                "ದಯವಿಟ್ಟು ನಿಮ್ಮ ನಾಲ್ಕು ಅಂಕಿಯ ಉದ್ಯೋಗಿ ಐಡಿಯನ್ನು ತಿಳಿಸಿ."
-            )
-        else:
-            greeting = english_context
-
-        # In Approach 2, store the English context in chat_ctx so LLM reasoning remains 100% English
-        self.chat_ctx.add_message(role="assistant", content=english_context)
-        self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {greeting}")
+        self._greeting_in_progress = True
         self._update_state("speaking")
-        await self.tts.speak_text(greeting)
-        await self.tts.wait_for_playout()
-        if self.agent_state == "speaking":
-            self._update_state("listening")
+        try:
+            # Wait 0.6s for ARI mixing bridge to be fully established before streaming audio
+            await asyncio.sleep(0.6)
+            active_lang = (
+                MULTI_STT_LANGUAGE
+                or STT_LANGUAGE
+                or DEEPGRAM_LANGUAGE
+                or MULTI_TTS_LANGUAGE_CODE
+                or SARVAM_LANGUAGE_CODE
+                or PRIMARY_LANGUAGE
+                or ""
+            ).lower()
+            is_tamil = active_lang.startswith("ta")
+            is_kannada = active_lang.startswith("kn")
+
+            english_context = (
+                "Hello! Welcome to Eoxys HR voice assistant. "
+                "Please say or enter your 4-digit employee ID to get started."
+            )
+
+            is_multilingual_tts = TTS_PROVIDER in ("sarvam", "multi", "multilingual")
+            if is_multilingual_tts and is_tamil:
+                greeting = (
+                    "வணக்கம்! ஈயாக்சிஸ் மனிதவள குரல் உதவியாளருக்கு நல்வரவு. "
+                    "தொடர உங்கள் நான்கு இலக்க பணியாளர் அடையாள எண்ணைக் கூறவும்."
+                )
+            elif is_multilingual_tts and is_kannada:
+                greeting = (
+                    "ನಮಸ್ಕಾರ! ಇಆಕ್ಸಿಸ್ ಎಚ್ಆರ್ ವಾಯ್ಸ್ ಅಸಿಸ್ಟೆಂಟ್‌ಗೆ ಸುಸ್ವಾಗತ. "
+                    "ದಯವಿಟ್ಟು ನಿಮ್ಮ ನಾಲ್ಕು ಅಂಕಿಯ ಉದ್ಯೋಗಿ ಐಡಿಯನ್ನು ತಿಳಿಸಿ."
+                )
+            else:
+                greeting = english_context
+
+            # In Approach 2, store the English context in chat_ctx so LLM reasoning remains 100% English
+            self.chat_ctx.add_message(role="assistant", content=english_context)
+            self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {greeting}")
+            await self.tts.speak_text(greeting)
+            await self.tts.wait_for_playout()
+        finally:
+            self._greeting_in_progress = False
+            if self.running and self.agent_state == "speaking":
+                self._update_state("listening")
 
     def say(self, text: str, allow_interruptions: bool = True) -> PlayoutHandle:
         """Speaks a text announcement into the phone line with playout handle."""
@@ -642,6 +684,11 @@ class AsteriskVoiceSession(BaseTelephonySession):
         self.agent_state = new_state
         if new_state == "speaking":
             self._speaking_start_time = time.monotonic()
+        elif new_state == "listening":
+            self._listening_started_at = time.monotonic()
+            # Clear any acoustic residual echo from STT buffer
+            if hasattr(self, "stt") and hasattr(self.stt, "reset_buffer"):
+                self.stt.reset_buffer()
         self.voice_controller.on_agent_substate_changed(new_state)
 
     # ── BaseTelephonySession abstract method implementations ─────────────────
@@ -744,8 +791,23 @@ class AsteriskVoiceSession(BaseTelephonySession):
                     break
 
                 elif msg_type == TYPE_AUDIO and payload:
-                    # 1. Forward raw PCM to Deepgram STT
-                    if self.stt:
+                    # 1. Forward raw PCM to STT
+                    # If BARGE_IN_ENABLED is False (e.g. VoIP software phones where speakers echo into mic),
+                    # do NOT feed audio to STT while the bot is speaking or thinking.
+                    # Also enforce a 250ms acoustic dissipation cooldown immediately after bot stops speaking,
+                    # to prevent room reverberation / speaker tail from tripping VAD!
+                    feed_to_stt = True
+                    if getattr(self, "_greeting_in_progress", False):
+                        feed_to_stt = False
+                    elif getattr(self, "_disconnecting", False):
+                        feed_to_stt = False
+                    elif not BARGE_IN_ENABLED:
+                        if self.agent_state in ("speaking", "thinking"):
+                            feed_to_stt = False
+                        elif getattr(self, "_listening_started_at", 0.0) and (time.monotonic() - self._listening_started_at) < 0.25:
+                            feed_to_stt = False
+
+                    if self.stt and feed_to_stt:
                         await self.stt.send_audio(payload)
 
                     # 2. In-band Goertzel DTMF detection & audio level diagnostics
@@ -773,7 +835,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
                                 "Verify MicroSIP microphone is not muted."
                             )
                         elif frame_rms >= 30.0:
-                            logger.info(f"🎙️ [Caller Audio] Sound detected (RMS={frame_rms:.1f}, Peak={max_val}).")
+                            logger.debug(f"🎙️ [Caller Audio] Sound detected (RMS={frame_rms:.1f}, Peak={max_val}).")
 
                     # Gate DTMF in-band detection: skip when agent is speaking to prevent
                     # TTS audio echoing through the microphone from registering false digits.
@@ -819,17 +881,17 @@ class AsteriskVoiceSession(BaseTelephonySession):
         if not text or not self.running:
             return
 
-        # Instant barge-in: If agent is speaking (or in initial greeting), stop speech immediately!
+        # Instant barge-in: only if BARGE_IN_ENABLED is True!
         if self.agent_state == "speaking":
+            if not BARGE_IN_ENABLED:
+                logger.info(f"⏩ [Barge-In Disabled] Ignoring acoustic echo '{text}' while agent was speaking.")
+                return
             logger.info(f"⚡ [Barge-In] Caller spoke '{text}' while agent was speaking -> interrupting speech.")
             self.interrupt()
 
         stt_latency = getattr(self.stt, "last_stt_latency_ms", 0.0) if self.stt else 0.0
 
-        # ── STT Debounce ────────────────────────────────────────────────
-        # Deepgram sometimes fires two speech_final events for a single
-        # utterance (echo, VAD re-trigger, etc.).  If the identical text
-        # arrives within the debounce window, skip the duplicate.
+        # ── STT Debounce & Ignore while Thinking/Speaking ───────────────
         now = time.time()
         if (
             text == self._last_stt_text
@@ -839,6 +901,12 @@ class AsteriskVoiceSession(BaseTelephonySession):
                 f"⏩ [STT Debounce] Skipping duplicate speech_final '{text}' "
                 f"({now - self._last_stt_time:.2f}s since last)"
             )
+            return
+
+        # If turn processing already started (e.g. thinking or synthesizing reply for this turn),
+        # ignore brief trailing breathing/re-triggers (e.g. "ஆ", "ம்") that arrive right after
+        if self.agent_state in ("thinking", "speaking") and len(text) <= 2 and (now - self._last_stt_time) < 1.5:
+            logger.info(f"⏩ [STT Trailing Ignore] Skipping trailing breath/noise '{text}' during state={self.agent_state}")
             return
         self._last_stt_text = text
         self._last_stt_time = now
@@ -913,8 +981,9 @@ class AsteriskVoiceSession(BaseTelephonySession):
             return "".join(reply_chunks).strip()
 
         # ── Approach 2 Cascaded Translation Streaming ──
-        # Split on sentence boundaries to translate fluent complete sentences
-        sentence_regex = re.compile(r"([.!?\n|।])")
+        # Split on sentence boundaries and natural conversational clause boundaries (commas, colons, semicolons)
+        # to synthesize and stream audio early without waiting for a 40+ word run-on response to finish.
+        delimiter_regex = re.compile(r"([.!?\n|।]|,\s+|;\s+|:\s+)")
         buffer = ""
 
         async for tok in token_generator:
@@ -924,54 +993,78 @@ class AsteriskVoiceSession(BaseTelephonySession):
             buffer += tok
 
             while True:
-                parts = sentence_regex.split(buffer, maxsplit=1)
-                if len(parts) >= 3:
-                    complete_sentence = (parts[0] + parts[1]).strip()
-                    buffer = parts[2]
-                    if complete_sentence:
-                        t0_tr = time.perf_counter()
-                        target_sentence = await self.translator.to_target(complete_sentence)
-                        tr_out_ms = (time.perf_counter() - t0_tr) * 1000
-                        logger.info(f"🌐 [Translator LLM -> TTS {tr_out_ms:.1f}ms]: '{complete_sentence}' => '{target_sentence}'")
-                        if timing_tracker is not None and "first_trans_out_ms" not in timing_tracker:
-                            timing_tracker["first_trans_out_ms"] = tr_out_ms
-
-                        t0_tts = time.perf_counter()
-                        await self.tts.speak_text(target_sentence)
-                        tts_ms = getattr(self.tts, "last_tts_duration_ms", (time.perf_counter() - t0_tts) * 1000)
-                        if timing_tracker is not None and "first_tts_ms" not in timing_tracker:
-                            timing_tracker["first_tts_ms"] = tts_ms
-
-                        if timing_tracker is not None and not timing_tracker.get("waterfall_logged"):
-                            timing_tracker["waterfall_logged"] = True
-                            t_now = time.perf_counter()
-                            stt_ms = timing_tracker.get("stt_ms", 0.0)
-                            trans_in_ms = timing_tracker.get("trans_in_ms", 0.0)
-                            rag_ms = timing_tracker.get("rag_ms", 0.0)
-                            rag_hit = timing_tracker.get("rag_hit", False)
-                            llm_ttft_ms = timing_tracker.get("llm_ttft_ms", 0.0)
-                            tool_ms = timing_tracker.get("tool_ms", 0.0)
-                            tool_name = timing_tracker.get("tool_name", "")
-                            trans_out_ms = timing_tracker.get("first_trans_out_ms", 0.0)
-                            tts_ms = timing_tracker.get("first_tts_ms", 0.0)
-                            audiosocket_ms = (t_now - timing_tracker.get("t_turn_start", t_now)) * 1000
-                            total_s = (t_now - timing_tracker.get("t_turn_start", t_now)) + (stt_ms / 1000.0)
-
-                            self._log_latency_waterfall(
-                                stt_ms=stt_ms,
-                                trans_in_ms=trans_in_ms,
-                                rag_ms=rag_ms,
-                                rag_hit=rag_hit,
-                                llm_ttft_ms=llm_ttft_ms,
-                                tool_ms=tool_ms,
-                                tool_name=tool_name,
-                                trans_out_ms=trans_out_ms,
-                                tts_ms=tts_ms,
-                                audiosocket_ms=audiosocket_ms,
-                                total_s=total_s,
-                            )
-                else:
+                match = delimiter_regex.search(buffer)
+                if not match:
                     break
+
+                split_pos = match.end()
+                candidate_chunk = buffer[:split_pos].strip()
+                remainder = buffer[split_pos:]
+
+                # For clause delimiters (comma, semicolon, colon), require at least 4 words
+                # so we don't synthesize tiny fragments (e.g., "Yes," or "Well," alone) unless it's a full sentence end.
+                delimiter = match.group(1)
+                is_terminal = any(term in delimiter for term in (".", "!", "?", "\n", "।", "|"))
+                word_count = len(candidate_chunk.split())
+
+                if not is_terminal and word_count < 4:
+                    # Look ahead for a subsequent delimiter if this clause is too brief
+                    next_match = delimiter_regex.search(buffer, split_pos)
+                    if next_match:
+                        split_pos = next_match.end()
+                        candidate_chunk = buffer[:split_pos].strip()
+                        remainder = buffer[split_pos:]
+                        delimiter = next_match.group(1)
+                        is_terminal = any(term in delimiter for term in (".", "!", "?", "\n", "।", "|"))
+                        word_count = len(candidate_chunk.split())
+                        if not is_terminal and word_count < 4:
+                            break
+                    else:
+                        break
+
+                buffer = remainder
+                if candidate_chunk:
+                    t0_tr = time.perf_counter()
+                    target_sentence = await self.translator.to_target(candidate_chunk)
+                    tr_out_ms = (time.perf_counter() - t0_tr) * 1000
+                    logger.info(f"🌐 [Translator LLM -> TTS {tr_out_ms:.1f}ms]: '{candidate_chunk}' => '{target_sentence}'")
+                    if timing_tracker is not None and "first_trans_out_ms" not in timing_tracker:
+                        timing_tracker["first_trans_out_ms"] = tr_out_ms
+
+                    t0_tts = time.perf_counter()
+                    await self.tts.speak_text(target_sentence)
+                    tts_ms = getattr(self.tts, "last_tts_duration_ms", (time.perf_counter() - t0_tts) * 1000)
+                    if timing_tracker is not None and "first_tts_ms" not in timing_tracker:
+                        timing_tracker["first_tts_ms"] = tts_ms
+
+                    if timing_tracker is not None and not timing_tracker.get("waterfall_logged"):
+                        timing_tracker["waterfall_logged"] = True
+                        t_now = time.perf_counter()
+                        stt_ms = timing_tracker.get("stt_ms", 0.0)
+                        trans_in_ms = timing_tracker.get("trans_in_ms", 0.0)
+                        rag_ms = timing_tracker.get("rag_ms", 0.0)
+                        rag_hit = timing_tracker.get("rag_hit", False)
+                        llm_ttft_ms = timing_tracker.get("llm_ttft_ms", 0.0)
+                        tool_ms = timing_tracker.get("tool_ms", 0.0)
+                        tool_name = timing_tracker.get("tool_name", "")
+                        trans_out_ms = timing_tracker.get("first_trans_out_ms", 0.0)
+                        tts_ms = timing_tracker.get("first_tts_ms", 0.0)
+                        audiosocket_ms = (t_now - timing_tracker.get("t_turn_start", t_now)) * 1000
+                        total_s = (t_now - timing_tracker.get("t_turn_start", t_now)) + (stt_ms / 1000.0)
+
+                        self._log_latency_waterfall(
+                            stt_ms=stt_ms,
+                            trans_in_ms=trans_in_ms,
+                            rag_ms=rag_ms,
+                            rag_hit=rag_hit,
+                            llm_ttft_ms=llm_ttft_ms,
+                            tool_ms=tool_ms,
+                            tool_name=tool_name,
+                            trans_out_ms=trans_out_ms,
+                            tts_ms=tts_ms,
+                            audiosocket_ms=audiosocket_ms,
+                            total_s=total_s,
+                        )
 
         # Flush any trailing sentence/clause
         if buffer.strip() and self.running:
@@ -1067,10 +1160,47 @@ class AsteriskVoiceSession(BaseTelephonySession):
         if rag_context_msg:
             self.chat_ctx.add_message(role="assistant", content=rag_context_msg)
 
-        # 3. Dynamic Goal-Based Tool Filtering (Reduces prompt token count from ~5,500 to ~400)
+        # Prune older messages using sliding window to stay safely under TPM limits
+        self.chat_ctx.truncate_sliding_window(max_history_turns=4)
+
+        # 3. Early Check: If caller expresses completion ("போதும்", "that's it", "thank you")
+        # Handle directly with farewell, telecom cut tone, and clean hangup without tool overload
+        is_termination_turn = self._is_call_termination_phrase(user_text, english_user_text)
+        if is_termination_turn:
+            logger.info(f"📴 [Call Termination Detected] Caller confirmed completion ('{user_text}'). Initiating closing sequence...")
+            self._update_state("speaking")
+            farewell_spoken = False
+            try:
+                # Fast model farewell without tools (minimal token payload)
+                farewell_stream = self.llm.chat(chat_ctx=self.chat_ctx, tools=[])
+                async def _farewell_gen():
+                    async for chunk in farewell_stream:
+                        delta = getattr(chunk, "delta", None)
+                        if delta:
+                            c = getattr(delta, "content", None)
+                            if c:
+                                yield c
+                closing_reply = await self._speak_agent_stream(_farewell_gen(), timing_tracker=timing_tracker)
+                if closing_reply:
+                    farewell_spoken = True
+                    self.chat_ctx.add_message(role="assistant", content=closing_reply)
+                    self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {closing_reply}")
+            except Exception as e:
+                logger.warning(f"⚠️ [LLM 429/Error on Termination Turn]: {e}. Using direct spoken closing.")
+
+            if not farewell_spoken:
+                direct_farewell = "HR-க்கு call பண்ணதுக்கு ரொம்ப thanks. நல்ல நாளாக அமைய வாழ்த்துகள்!"
+                await self.tts.speak_text(direct_farewell)
+                await self.tts.wait_for_playout()
+
+            # Playout telecom cut tone (dual frequency 480Hz+620Hz) and cleanly hang up
+            await self._hangup_with_disconnect_tone()
+            return
+
+        # 4. Dynamic Goal-Based Tool Filtering (Reduces prompt token count from ~5,500 to ~400)
         turn_tools = self._get_relevant_tools_for_turn(english_user_text)
 
-        # 4. Call LLM with Pruned Tool Set
+        # 5. Call LLM with Pruned Tool Set
         try:
             t0_llm = time.perf_counter()
             stream = self.llm.chat(chat_ctx=self.chat_ctx, tools=turn_tools)
@@ -1151,17 +1281,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
 
                     # Premature Hangup Guard: Prevent model from calling end_call when caller just declined a proposal
                     if fn_name == "end_call":
-                        # Check translated english_user_text for accurate keyword detection
-                        caller_words = re.sub(r'[^\w\s]', '', (english_user_text or user_text or "").lower())
-                        explicit_end = any(
-                            k in caller_words
-                            for k in (
-                                "bye", "goodbye", "end call", "hang up", "disconnect",
-                                "that's all", "thats all", "no thank you", "no thanks",
-                                "nothing else", "i'm done", "im done", "no more questions",
-                                "that is all"
-                            )
-                        )
+                        explicit_end = self._is_call_termination_phrase(user_text, english_user_text)
                         if not explicit_end:
                             logger.info(f"🛡️ [Guardrail] Blocked unprompted end_call (caller said '{user_text}'). Guiding agent to offer further help.")
                             self.chat_ctx.add_message(
@@ -1220,6 +1340,8 @@ class AsteriskVoiceSession(BaseTelephonySession):
                             tool_ms = (time.perf_counter() - t0_tool) * 1000
                             timing_tracker["tool_ms"] = tool_ms
                             logger.info(f"🛠️ [Tool Executed in {tool_ms:.1f}ms] {fn_name}")
+
+                            end_call_invoked = (fn_name == "end_call")
 
                             # Sync verified employee ID if identity tool just succeeded
                             new_verified = getattr(self.run_ctx.session, "verified_employee_id", None)
@@ -1283,6 +1405,13 @@ class AsteriskVoiceSession(BaseTelephonySession):
                                 self.chat_ctx.add_message(role="assistant", content=followup_reply)
                                 self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {followup_reply}")
 
+                            # If end_call was executed, now that agent farewell has been spoken and played out,
+                            # play the telecom cut tone and cleanly disconnect the line!
+                            if end_call_invoked:
+                                logger.info("📴 [End Call Triggered] Agent farewell delivered. Playing telecom disconnect tone and hanging up...")
+                                await self._hangup_with_disconnect_tone()
+                                return
+
                         except Exception as e:
                             logger.error(f"❌ Tool execution failed for {fn_name}: {e}", exc_info=True)
                     else:
@@ -1294,6 +1423,54 @@ class AsteriskVoiceSession(BaseTelephonySession):
         finally:
             if self.running:
                 self._update_state("listening")
+
+    def _is_call_termination_phrase(self, user_text: str, english_user_text: str) -> bool:
+        """
+        Detects if caller signaled that they are finished and want to conclude/cut the call.
+        Supports Tamil (script & transliteration) and English expressions.
+        """
+        tamil_kw = (
+            "போதும்", "அவ்வளவுதான்", "அவ்வளவு தான்", "இல்லை போதும்", "போதும் நன்றி",
+            "அவ்வளவுதான் நன்றி", "வேண்டாம்", "இல்லை வேண்டாம்", "வேற எதுவும் இல்ல",
+            "வேற எதுவும் வேண்டாம்", "வேறொன்றும் இல்லை", "நன்றி", "ரொம்ப நன்றி",
+            "மிக்க நன்றி", "முடிந்தது", "சரி போதும்", "கட் பண்ணுங்க", "கட் பண்ணலாம்",
+            "pothum", "podhum", "avalothan", "avalo thaan", "avalthan", "avlodhan",
+            "illai pothum", "illa pothum", "pothum nandri", "vendam", "vendaam",
+            "nandri", "romba nandri", "mudinjithu", "sari pothum", "cut pannunga"
+        )
+        english_kw = (
+            "bye", "goodbye", "end call", "hang up", "disconnect",
+            "that's all", "thats all", "that is all",
+            "that's it", "thats it", "that is it",
+            "this is enough", "that's enough", "thats enough", "that is enough",
+            "it's enough", "its enough", "enough",
+            "no thank you", "no thanks", "nothing else", "nothing more",
+            "i'm done", "im done", "no more questions",
+            "don't want anything", "dont want anything",
+            "don't need anything", "dont need anything",
+            "thank you", "thanks", "thank you so much", "all done",
+            "cut the call", "cut call"
+        )
+        followup_kw = (
+            "leave", "balance", "apply", "attend", "punch", "regulariz",
+            "salary", "pay", "payslip", "policy", "holiday", "calendar",
+            "benefit", "insurance", "wfh", "home", "shift", "ticket", "grievance",
+            "meeting", "coordinator", "human", "transfer", "check", "status",
+            "சொல்லுங்க", "வேண்டும்", "பார்க்கணும்", "விவரம்"
+        )
+        raw_text = (user_text or "").lower()
+        trans_text = (english_user_text or "").lower()
+        combined = f"{raw_text} {trans_text}"
+
+        has_end_term = any(k in combined for k in tamil_kw + english_kw)
+        if not has_end_term:
+            return False
+
+        has_followup = any(k in combined for k in followup_kw)
+        if has_followup:
+            return False
+
+        return True
 
     def _get_relevant_tools_for_turn(self, user_text: str) -> list[Callable]:
         """
@@ -1383,11 +1560,60 @@ class AsteriskVoiceSession(BaseTelephonySession):
             logger.error(f"Exception during ARI transfer: {e}")
             return False
 
+    async def _hangup_with_disconnect_tone(self) -> None:
+        """
+        Plays an authentic telecom disconnect / call cut tone (480Hz+620Hz dual frequency,
+        cadence 400ms ON / 400ms OFF) into the caller channel before closing the line.
+        """
+        if getattr(self, "_disconnecting", False):
+            return
+        self._disconnecting = True
+        logger.info("📴 [Disconnect Sequence] Initiating closing sequence and telecom cut tone...")
+
+        try:
+            # 1. Wait for agent goodbye speech to finish playing completely into AudioSocket
+            if self.tts:
+                await self.tts.wait_for_playout(timeout=6.0)
+            if self.audio_queue:
+                await self.audio_queue.wait_for_playout(timeout=4.0)
+            await asyncio.sleep(0.3)
+
+            # 2. Generate and enqueue 1.6s authentic disconnect / busy tone (two 400ms beeps with gap)
+            tone_pcm = self._generate_disconnect_tone(duration_s=1.6)
+            if self.audio_queue and self.running:
+                logger.info("🔊 [Disconnect Tone] Playing call cut tone (480Hz+620Hz) to caller...")
+                self.audio_queue.enqueue_pcm(tone_pcm)
+                self.audio_queue.flush()
+                # Wait for tone frames to stream out to Asterisk
+                await self.audio_queue.wait_for_playout(timeout=3.0)
+                # Extra 250ms buffer for Asterisk RTP jitter buffer playout to phone speaker
+                await asyncio.sleep(0.25)
+        except Exception as e:
+            logger.error(f"❌ [Disconnect Tone Error]: {e}", exc_info=True)
+        finally:
+            # 3. Perform final hangup
+            logger.info("📴 [Disconnect Sequence] Disconnect tone finished. Hanging up Asterisk channel...")
+            await self.hangup()
+
+    def _generate_disconnect_tone(self, duration_s: float = 1.6) -> bytes:
+        """
+        Generates standard telephony disconnect / busy dual tone (480Hz + 620Hz)
+        at 8000 Hz 16-bit PCM (slin).
+        Cadence: 400ms ON / 400ms OFF.
+        """
+        num_samples = int(self.sample_rate * duration_s)
+        t = np.linspace(0, duration_s, num_samples, endpoint=False, dtype=np.float32)
+        cadence_mask = ((t % 0.8) < 0.4).astype(np.float32)
+        tone = 0.35 * (np.sin(2 * np.pi * 480 * t) + np.sin(2 * np.pi * 620 * t)) * cadence_mask
+        pcm_16 = np.clip(tone * 32767, -32768, 32767).astype(np.int16)
+        return pcm_16.tobytes()
+
     async def hangup(self) -> None:
         """Ends the call cleanly across Asterisk ARI and AudioSocket."""
         if not self.running:
             return
         self.running = False
+        self._disconnecting = True
         logger.info(f"📴 [Session {self.call_uuid}] Hanging up call...")
 
         # Update FSM state to ENDING -> READY

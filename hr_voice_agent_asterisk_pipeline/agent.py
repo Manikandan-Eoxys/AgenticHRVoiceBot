@@ -107,7 +107,10 @@ def validate_config() -> bool:
         return False
 
     llm_info = LLM_PROVIDER
-    if LLM_PROVIDER == "groq":
+    if LLM_PROVIDER in ("gemini", "google"):
+        gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        llm_info = f"gemini ({gemini_model})"
+    elif LLM_PROVIDER == "groq":
         llm_info = f"groq ({GROQ_MODEL})"
     elif LLM_PROVIDER == "openrouter":
         llm_info = f"openrouter ({OPENROUTER_MODEL})"

@@ -52,6 +52,9 @@ class Config:
 
     GROQ_API_KEY   = os.getenv("GROQ_API_KEY", None)
     GROQ_MODEL     = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", None)
+    GEMINI_MODEL   = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
  
     LLM_PROVIDER   = os.getenv("LLM_PROVIDER", "auto").strip().lower()
     LLM_MODEL      = os.getenv("LLM_MODEL", "google/gemma-4-31b-it")
@@ -140,11 +143,20 @@ class Config:
     SQL_SERVER_CONN_STR = os.getenv("SQL_SERVER_CONN_STR", None)
  
     # ------------------------------------------------------------------
+    # Telephony & Barge-In
+    # When BARGE_IN_ENABLED is False (default for VoIP softphones like MicroSIP
+    # without hardware echo cancellation), caller audio is muted to STT while
+    # agent is speaking. This completely prevents acoustic speaker echo loops.
+    # ------------------------------------------------------------------
+    BARGE_IN_ENABLED = os.getenv("BARGE_IN_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+
+    # ------------------------------------------------------------------
     # Sync Scheduler
     # How often (minutes) the background job syncs pending records
     # to IFS Cloud and SQL Server.
     # ------------------------------------------------------------------
     SYNC_INTERVAL_MINUTES = int(os.getenv("SYNC_INTERVAL_MINUTES", "15"))
+    ENABLE_EXTERNAL_SYNC = os.getenv("ENABLE_EXTERNAL_SYNC", "false").lower() in ("true", "1")
  
     # ------------------------------------------------------------------
     # Notification Channels
@@ -237,6 +249,9 @@ OPENROUTER_MODEL   = Config.OPENROUTER_MODEL
 
 GROQ_API_KEY = Config.GROQ_API_KEY
 GROQ_MODEL   = Config.GROQ_MODEL
+
+GEMINI_API_KEY = Config.GEMINI_API_KEY
+GEMINI_MODEL   = Config.GEMINI_MODEL
  
 LLM_PROVIDER = Config.LLM_PROVIDER
 LLM_MODEL    = Config.LLM_MODEL
@@ -315,3 +330,11 @@ RAG_ALLOWED_HOSTS      = Config.RAG_ALLOWED_HOSTS
 RAG_ALLOW_INSECURE_DEV = Config.RAG_ALLOW_INSECURE_DEV
 RAG_ALLOW_METADATA_CONFIG = Config.RAG_ALLOW_METADATA_CONFIG
 RAG_SECRET_KEY         = Config.RAG_SECRET_KEY
+
+# Telephony
+BARGE_IN_ENABLED       = Config.BARGE_IN_ENABLED
+ENABLE_EXTERNAL_SYNC   = Config.ENABLE_EXTERNAL_SYNC
+
+# Telephony
+BARGE_IN_ENABLED       = Config.BARGE_IN_ENABLED
+ENABLE_EXTERNAL_SYNC   = Config.ENABLE_EXTERNAL_SYNC

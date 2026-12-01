@@ -492,10 +492,10 @@ class GlobalMonitorFSM:
                     self._previous_state = old
                     self._state_updated_at = time.time()
                     self._pending_next = None
-                    logger.info(f"➡️ GlobalFSM Transition [global]: {old.name} → {self.next_state.name} "
-                                f"(active={active}, agents={agents}, unhealthy={unhealthy})")
+                    logger.debug(f"➡️ GlobalFSM Transition [global]: {old.name} → {self.next_state.name} "
+                                 f"(active={active}, agents={agents}, unhealthy={unhealthy})")
                     self.current_state = self.next_state
-                    self.log_kpis(trigger=f"{old.name} → {self.next_state.name}")
+                    # self.log_kpis(trigger=f"{old.name} → {self.next_state.name}")
                     self._push_monitoring_async()
             else:
                 # State is stable — clear any pending dwell candidate
