@@ -27,6 +27,8 @@ logs/
 
 # Database
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 
@@ -60,3 +62,11 @@ hr_voice_agent/bin/lib/ollama/
 
 # web call dev certs
 hr_voice_agent_asterisk_pipeline/certs/
+
+# Local virtual environments & large downloaded model weights
+.venv_bge/
+/IndicParlerTTS/
+/Indic_Multilingual_STT.nemo
+/models/
+hr_voice_agent_asterisk_pipeline/models/mms-tts-tam/
+

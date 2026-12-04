@@ -216,9 +216,15 @@ class AsteriskVoiceController:
         self.collector: Any = collector
         self.call_metadata: dict = call_metadata or {}
 
-        # Tools Controller manages domain goal services & tools
+        # Tools Controller manages domain goal services & tools (empty in multi-tenant headless mode)
+        effective_goals = goal_classes
+        if effective_goals is None and (
+            (self.call_metadata and self.call_metadata.get("tenant_key"))
+            or os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+        ):
+            effective_goals = []
         self.tools_controller: AgentToolsController = AgentToolsController(
-            goal_classes=goal_classes,
+            goal_classes=effective_goals,
             call_type=self.call_type,
             job_ctx=self.job_ctx,
             collector=self.collector,
@@ -626,8 +632,8 @@ class AsteriskVoiceController:
     # PRIVATE HELPERS
     # ------------------------------------------------------------------
     def _build_engines(self) -> None:
-        from models.llm_selector import get_llm_choice  # same decision the call session uses
-        logger.info("[Asterisk FSM] Engine config: %s.", get_llm_choice().describe())
+        from models.llm_selector import resolve_runtime_llm_choice
+        logger.info("[Asterisk FSM] Engine config: %s.", resolve_runtime_llm_choice().describe())
 
     def _prime_ollama_model(self) -> None:
         _prime_ollama_model(self.ollama_base_url, self.ollama_model)

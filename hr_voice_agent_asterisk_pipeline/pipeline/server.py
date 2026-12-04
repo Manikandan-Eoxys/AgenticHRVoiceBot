@@ -69,11 +69,14 @@ class AsteriskServer:
         self.channel_callers: Dict[str, str] = {}                    # channel_id -> caller_num
         self.outbound_calls: Dict[str, Dict[str, Any]] = {}          # channel_id -> outbound call info (see pipeline/outbound.py)
         self.web_bridges: Dict[str, Any] = {}                        # web-call uuid -> WebCallBridge (browser leg)
+        self.web_call_metadata: Dict[str, Dict[str, Any]] = {}       # web-call uuid -> synced tenant/session metadata
+        self.sip_call_metadata: Dict[str, Dict[str, Any]] = {}       # channel_id -> synced tenant/gate metadata
         self.relay_calls: Dict[str, Any] = {}                        # relay uuid -> RelayEntry (coordinator leg of a web call)
         self.external_channels: Dict[str, str] = {}                  # caller channel_id -> AudioSocket (externalMedia) channel id
         self.transfers = TransferManager(self)                       # coordinator hand-off (pipeline/transfer.py)
         self.http_session: Optional[aiohttp.ClientSession] = None
         self._server: Optional[asyncio.Server] = None
+        self.ari_connected: bool = False
         self._running = True
 
     async def _get_http_session(self) -> aiohttp.ClientSession:
@@ -83,21 +86,23 @@ class AsteriskServer:
         return self.http_session
 
     async def start(self) -> None:
-        """Starts the AudioSocket TCP server and ARI WebSocket listener."""
+        """Starts the AudioSocket TCP server and (optionally) ARI WebSocket listener."""
         logger.info(f"🚀 Initializing Asterisk Telephony Daemon (App: {ARI_APP_NAME})...")
+        headless = os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+        ari_enabled = os.getenv("ARI_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
 
         # Start Global Monitor FSM thread & background scheduler
         start_global_monitor()
         try:
-            prewarm_worker_resources(run_startup_check)
+            prewarm_worker_resources(None if headless else run_startup_check)
         except Exception:
             logger.exception("Worker prewarm completed with warnings (continuing).")
 
-        # Start email approval daemon for manager leave workflows
-        try:
-            start_email_approval_daemon(poll_interval=15)
-        except Exception as e:
-            logger.warning(f"Could not start email approval daemon: {e}")
+        if not headless:
+            try:
+                start_email_approval_daemon(poll_interval=15)
+            except Exception as e:
+                logger.warning(f"Could not start email approval daemon: {e}")
 
         self.http_session = await self._get_http_session()
 
@@ -110,11 +115,15 @@ class AsteriskServer:
         addrs = ", ".join(str(s.getsockname()) for s in self._server.sockets)
         logger.info(f"🌐 [AudioSocket] TCP server listening on {addrs} (Advertised: {AST_BRIDGE_ADVERTISE_HOST}:{AST_BRIDGE_PORT})")
 
-        # 2. Run AudioSocket server and ARI WebSocket event listener concurrently
-        await asyncio.gather(
-            self._server.serve_forever(),
-            self._ari_event_loop(),
-        )
+        # 2. Run AudioSocket server (and ARI WebSocket listener if enabled)
+        if ari_enabled:
+            await asyncio.gather(
+                self._server.serve_forever(),
+                self._ari_event_loop(),
+            )
+        else:
+            logger.info("☎️ [ARI] Disabled (ARI_ENABLED=0) — running AudioSocket + WebRTC mode.")
+            await self._server.serve_forever()
 
     async def _ari_event_loop(self) -> None:
         """Connects to Asterisk ARI WebSocket and handles incoming call events."""
@@ -125,6 +134,7 @@ class AsteriskServer:
                 http_session = await self._get_http_session()
                 logger.info(f"🔌 Connecting to Asterisk ARI WebSocket: {ws_url}")
                 async with http_session.ws_connect(ws_url) as ws:
+                    self.ari_connected = True
                     logger.info(f"✅ Connected to Asterisk ARI Stasis Application '{ARI_APP_NAME}'")
                     async for msg in ws:
                         if not self._running:
@@ -139,7 +149,9 @@ class AsteriskServer:
                             break
             except Exception as e:
                 logger.warning(f"⚠️ ARI connection error: {e}. Retrying in 4 seconds...")
-                await asyncio.sleep(4)
+            finally:
+                self.ari_connected = False
+            await asyncio.sleep(4)
 
     async def _handle_ari_event(self, event: Dict[str, Any]) -> None:
         """Dispatches ARI events: StasisStart, StasisEnd, ChannelDtmfReceived."""
@@ -169,13 +181,41 @@ class AsteriskServer:
                 await self._setup_incoming_call(channel_id, callee, answer=False)
                 return
 
-            logger.info(f"📞 [ARI] Incoming call on channel {channel_id} from '{caller_num}'")
+            dialed_exten = str(channel.get("dialplan", {}).get("exten") or "").strip()
+            logger.info(f"📞 [ARI] Incoming call on channel {channel_id} from '{caller_num}' (exten='{dialed_exten}')")
 
-            # Check security blocklist before answering
+            # Check static security blocklist before answering
             if is_number_blocked(caller_num):
                 logger.warning(f"🚫 [CALL REJECTED] Caller '{caller_num}' is blocked. Hanging up channel {channel_id}.")
                 await self._hangup_channel(channel_id)
                 return
+
+            # Multi-tenant DID -> tenant_key resolution & gate check
+            from runtime.replica_store import get_replica_store
+            from runtime.call_hydrator import evaluate_call_gate
+
+            store = get_replica_store()
+            tenant_key = store.resolve_tenant_by_did(dialed_exten)
+            if tenant_key:
+                org = store.get_organization(tenant_key)
+                if org:
+                    allowed, reason, reject_msg = evaluate_call_gate(org, caller_num)
+                    if not allowed and reason != "AFTER_HOURS_DISCONNECT":
+                        logger.warning(
+                            "🚫 [ARI Tenant Gate] Rejected channel %s (tenant=%s, reason=%s)",
+                            channel_id, tenant_key, reason,
+                        )
+                        await self._hangup_channel(channel_id, reason=reason)
+                        return
+                    sip_meta: Dict[str, Any] = {
+                        "tenant_key": tenant_key,
+                        "external_call_id": f"sip_{channel_id}",
+                        "caller_handle": caller_num,
+                        "channel_type": "TELEPHONE_CALL",
+                    }
+                    if not allowed and reason == "AFTER_HOURS_DISCONNECT":
+                        sip_meta["after_hours_message"] = reject_msg
+                    self.sip_call_metadata[channel_id] = sip_meta
 
             self.channel_callers[channel_id] = caller_num
             await self._setup_incoming_call(channel_id, caller_num)
@@ -324,6 +364,9 @@ class AsteriskServer:
             # 2. Instantiate and launch isolated voice session for this call
             http_session = await self._get_http_session()
             outbound = self.outbound_calls.get(channel_id)     # None for inbound phone calls and web calls
+            web_meta = self.web_call_metadata.pop(call_uuid, None)
+            sip_meta = self.sip_call_metadata.pop(channel_id, None)
+            call_meta = web_meta or sip_meta or (dict(outbound) if outbound else None)
             session = AsteriskVoiceSession(
                 call_uuid=call_uuid,
                 channel_id=channel_id,
@@ -333,7 +376,7 @@ class AsteriskServer:
                 sample_rate=AST_SAMPLE_RATE,
                 ari_client_session=http_session,
                 call_type=outbound["call_type"] if outbound else "inbound",
-                call_metadata=dict(outbound) if outbound else None,
+                call_metadata=call_meta,
                 transfer_handler=lambda target, session=None, _cid=channel_id: self.transfers.transfer(_cid, target, session=session),
             )
             self.active_sessions[channel_id] = session

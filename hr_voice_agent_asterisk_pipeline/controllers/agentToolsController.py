@@ -93,7 +93,9 @@ class AgentToolsController:
         self.job_ctx: Any = job_ctx
         self.collector: Any = collector
         self.call_metadata: dict = call_metadata or {}
-        self.goal_classes: list[Type[GoalService]] = goal_classes or ALL_GOAL_CLASSES
+        self.goal_classes: list[Type[GoalService]] = (
+            ALL_GOAL_CLASSES if goal_classes is None else goal_classes
+        )
 
         # 1. Domain Goal Services (Business Logic)
         self._services: dict[str, GoalService] = {}

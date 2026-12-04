@@ -1,14 +1,7 @@
-"""llm_selector.py - the single place that decides which LLM the voice agent uses.
+"""llm_selector.py - dynamic per-call and fallback LLM builder (no process-wide singleton lock-in).
 
-Decided ONCE per process (before the first call) and reused by every call:
-
-  LLM_PROVIDER=auto        (default) cloud LLM if a key is set (OPENROUTER_API_KEY, then GROQ_API_KEY),
-                           otherwise the local Ollama model
-  LLM_PROVIDER=local       always local Ollama, even if cloud keys exist
-  LLM_PROVIDER=openrouter  OpenRouter (falls back to local Ollama if the key is missing)
-  LLM_PROVIDER=groq        Groq       (falls back to local Ollama if the key is missing)
-
-When a cloud LLM is chosen, local Ollama is still wired in as the automatic fallback for outages.
+Supports: GEMINI, OPENAI, GROK, OPENROUTER, GROQ, and OLLAMA.
+When a cloud LLM is chosen and local Ollama is available, wraps in FallbackLLM.
 """
 from __future__ import annotations
 
@@ -16,22 +9,45 @@ import logging
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("llm_selector")
 
+OPENAI_BASE_URL = "https://api.openai.com/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GROK_BASE_URL = "https://api.x.ai/v1"
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+PROVIDER_BASE_URLS: Dict[str, str] = {
+    "openai": OPENAI_BASE_URL,
+    "openrouter": OPENROUTER_BASE_URL,
+    "groq": GROQ_BASE_URL,
+    "grok": GROK_BASE_URL,
+    "gemini": GEMINI_OPENAI_BASE_URL,
+}
+
+PROVIDER_DEFAULT_MODELS: Dict[str, str] = {
+    "openai": "gpt-4o-mini",
+    "openrouter": "qwen/qwen-2.5-72b-instruct",
+    "groq": "openai/gpt-oss-120b",
+    "grok": "grok-3-mini",
+    "gemini": "gemini-2.5-flash",
+    "ollama": "qwen3:8b",
+}
 
 
 @dataclass(frozen=True)
 class LLMChoice:
-    provider: str          # "ollama" | "openrouter" | "groq"
+    provider: str          # "ollama" | "openrouter" | "groq" | "openai" | "gemini" | "grok"
     model: str
     base_url: str
     api_key: str           # "" for local Ollama
-    reason: str            # why this was picked (logged once at startup)
+    reason: str
     ollama_model: str
     ollama_base_url: str
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
 
     @property
     def is_cloud(self) -> bool:
@@ -43,14 +59,27 @@ class LLMChoice:
         return f"local Ollama ({self.ollama_model}) - {self.reason}"
 
 
+def is_headless_mode() -> bool:
+    return os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _setting(name: str, default: str = "") -> str:
-    import config
-    return str(getattr(config, name, None) or os.getenv(name, default) or default).strip()
+    try:
+        import config
+        return str(getattr(config, name, None) or os.getenv(name, default) or default).strip()
+    except Exception:
+        return str(os.getenv(name, default) or default).strip()
 
 
-@lru_cache(maxsize=1)
-def get_llm_choice() -> LLMChoice:
-    """Resolve the LLM once and cache it, so every call in this process uses the same one."""
+def _valid_key(key: Optional[str]) -> bool:
+    if not key:
+        return False
+    low = key.strip().lower()
+    return bool(low) and not low.startswith("your-") and "placeholder" not in low and len(low) >= 8
+
+
+def _resolve_env_choice(providers_auto: tuple[str, ...] = ("openrouter", "groq")) -> LLMChoice:
+    """Resolve default LLM from environment/config (uncached for dynamic per-call use)."""
     ollama_model = _setting("OLLAMA_MODEL", "qwen3:8b")
     ollama_url = _setting("OLLAMA_BASE_URL", "http://localhost:11434/v1")
     requested = (_setting("LLM_PROVIDER", "auto") or "auto").lower()
@@ -62,32 +91,36 @@ def get_llm_choice() -> LLMChoice:
     def local(reason: str) -> LLMChoice:
         return LLMChoice("ollama", ollama_model, ollama_url, "", reason, ollama_model, ollama_url)
 
-    def cloud(provider: str, reason: str) -> LLMChoice | None:
+    def cloud(provider: str, reason: str) -> Optional[LLMChoice]:
         key = _setting(f"{provider.upper()}_API_KEY")
-        if not key or key.lower().startswith("your-") or "placeholder" in key.lower() or len(key) < 15:
+        if not _valid_key(key):
             return None
-        if provider == "openrouter":
-            model = _setting("OPENROUTER_MODEL", "qwen/qwen-2.5-72b-instruct")
-            return LLMChoice(provider, model, OPENROUTER_BASE_URL, key, reason, ollama_model, ollama_url)
-        model = _setting("GROQ_MODEL", "openai/gpt-oss-120b")
-        return LLMChoice(provider, model, GROQ_BASE_URL, key, reason, ollama_model, ollama_url)
+        model = _setting(f"{provider.upper()}_MODEL", PROVIDER_DEFAULT_MODELS.get(provider, ""))
+        base_url = _setting(f"{provider.upper()}_BASE_URL", PROVIDER_BASE_URLS.get(provider, OPENAI_BASE_URL))
+        return LLMChoice(provider, model, base_url, key, reason, ollama_model, ollama_url)
 
     if requested == "local":
         return local("LLM_PROVIDER=local")
-    if requested in ("openrouter", "groq"):
+    if requested in PROVIDER_BASE_URLS:
         choice = cloud(requested, f"LLM_PROVIDER={requested}")
         return choice or local(f"LLM_PROVIDER={requested} but {requested.upper()}_API_KEY is not set")
     if requested != "auto":
         logger.warning("Unknown LLM_PROVIDER=%r - treating as 'auto'", requested)
-    for provider in ("openrouter", "groq"):
+    for provider in providers_auto:
         choice = cloud(provider, f"auto: {provider.upper()}_API_KEY is set")
         if choice:
             return choice
     return local("auto: no cloud LLM key set")
 
 
-def build_llm(choice: LLMChoice | None = None):
-    """Create the LLM object for one call from the (cached) choice."""
+@lru_cache(maxsize=1)
+def get_llm_choice() -> LLMChoice:
+    """Process-cached env fallback for legacy callers and tests."""
+    return _resolve_env_choice(("openrouter", "groq"))
+
+
+def build_llm(choice: Optional[LLMChoice] = None):
+    """Create the LLM object for one call from an LLMChoice."""
     from models.ollama_llm import FallbackLLM, OllamaLLM
 
     choice = choice or get_llm_choice()
@@ -96,5 +129,103 @@ def build_llm(choice: LLMChoice | None = None):
         return local
     from models.llm_types import OpenAICompatibleLLM
 
-    cloud_llm = OpenAICompatibleLLM(model=choice.model, api_key=choice.api_key, base_url=choice.base_url)
+    cloud_llm = OpenAICompatibleLLM(
+        model=choice.model,
+        api_key=choice.api_key,
+        base_url=choice.base_url,
+        temperature=choice.temperature,
+        max_tokens=choice.max_tokens,
+    )
     return FallbackLLM(primary_llm=cloud_llm, fallback_llm=local)
+
+
+def build_llm_from_config(
+    llm_cfg: Optional[Dict[str, Any]],
+    configured_llm_providers: Optional[list[Dict[str, Any]]] = None,
+    allow_env_fallback: Optional[bool] = None,
+) -> tuple[Any, LLMChoice]:
+    """Build a per-call LLM from synced llm_override / platform llm_config."""
+    ollama_model = _setting("OLLAMA_MODEL", "qwen3:8b")
+    ollama_url = _setting("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    use_env = (not is_headless_mode()) if allow_env_fallback is None else bool(allow_env_fallback)
+    cfg = dict(llm_cfg or {})
+    provider = str(cfg.get("provider") or "").strip().lower()
+
+    if not provider:
+        for item in (configured_llm_providers or []):
+            if item.get("is_active") and (str(item.get("provider") or "").strip().lower() == "ollama" or _valid_key(item.get("api_key"))):
+                cfg = dict(item)
+                provider = str(cfg.get("provider") or "").strip().lower()
+                break
+
+    if not provider:
+        if use_env:
+            choice = _resolve_env_choice(("gemini", "openai", "openrouter", "groq", "grok"))
+            return build_llm(choice), choice
+        choice = LLMChoice("ollama", ollama_model, ollama_url, "", "headless: awaiting synced LLM config", ollama_model, ollama_url)
+        return build_llm(choice), choice
+
+    # Enrich override with credentials from configured_providers if api_key wasn't on the override
+    if provider != "ollama" and not _valid_key(cfg.get("api_key")):
+        for item in (configured_llm_providers or []):
+            if str(item.get("provider") or "").strip().lower() == provider and _valid_key(item.get("api_key")):
+                cfg["api_key"] = item.get("api_key")
+                if not cfg.get("base_url") and item.get("base_url"):
+                    cfg["base_url"] = item.get("base_url")
+                if not cfg.get("model") and item.get("model"):
+                    cfg["model"] = item.get("model")
+                break
+        if use_env and not _valid_key(cfg.get("api_key")):
+            env_key = _setting(f"{provider.upper()}_API_KEY")
+            if _valid_key(env_key):
+                cfg["api_key"] = env_key
+
+    temp = float(cfg["temperature"]) if cfg.get("temperature") is not None else None
+    max_tok = int(cfg["max_tokens"]) if cfg.get("max_tokens") is not None else None
+
+    if provider == "ollama":
+        model = str(cfg.get("model") or ollama_model).strip()
+        base_url = str(cfg.get("base_url") or ollama_url).strip()
+        choice = LLMChoice("ollama", model, base_url, "", "synced_config", model, base_url, temp, max_tok)
+        return build_llm(choice), choice
+
+    api_key = str(cfg.get("api_key") or "").strip()
+    if provider in PROVIDER_BASE_URLS and _valid_key(api_key):
+        model = str(cfg.get("model") or PROVIDER_DEFAULT_MODELS.get(provider, "gpt-4o-mini")).strip()
+        base_url = str(cfg.get("base_url") or PROVIDER_BASE_URLS[provider]).strip()
+        choice = LLMChoice(provider, model, base_url, api_key, "synced_config", ollama_model, ollama_url, temp, max_tok)
+        return build_llm(choice), choice
+
+    if use_env:
+        logger.warning("Synced LLM provider '%s' missing valid credentials; falling back to env selection.", provider)
+        choice = _resolve_env_choice(("gemini", "openai", "openrouter", "groq", "grok"))
+        return build_llm(choice), choice
+
+    logger.warning("Synced LLM provider '%s' missing valid credentials in headless replica; using local Ollama.", provider)
+    choice = LLMChoice(
+        "ollama",
+        ollama_model,
+        ollama_url,
+        "",
+        f"headless: synced provider '{provider}' missing API key",
+        ollama_model,
+        ollama_url,
+    )
+    return build_llm(choice), choice
+
+
+def resolve_runtime_llm_choice(store: Optional[Any] = None) -> LLMChoice:
+    """Resolve current active LLM choice: synced ReplicaStore in headless mode, else .env."""
+    if not is_headless_mode():
+        return get_llm_choice()
+    if store is None:
+        from runtime.replica_store import get_replica_store
+        store = get_replica_store()
+    plat = store.get_platform_config() or {}
+    configured = plat.get("configured_providers") or {}
+    _, choice = build_llm_from_config(
+        plat.get("llm_config"),
+        configured_llm_providers=configured.get("llm"),
+        allow_env_fallback=False,
+    )
+    return choice

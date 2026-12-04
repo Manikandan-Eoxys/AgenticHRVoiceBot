@@ -27,18 +27,23 @@ def webcall_enabled() -> bool:
 @dataclass(frozen=True)
 class WebCallSettings:
     host: str = "0.0.0.0"
-    port: int = 8443
+    port: int = 8000
     cert_file: str = ""
     key_file: str = ""
     static_dir: Path = PIPELINE_DIR / "web"
     audiosocket_host: str = "127.0.0.1"
     audiosocket_port: int = 9090
-    max_calls: int = 2
-    per_ip_max: int = 1
-    offers_per_minute: int = 6
-    max_seconds: int = 300
+    max_calls: int = 10
+    per_ip_max: int = 3
+    offers_per_minute: int = 20
+    max_seconds: int = 1800
     connect_timeout: int = 20
-    allowed_origins: tuple = ()
+    allowed_origins: tuple = (
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    )
     trust_proxy: bool = False
     ice_servers: tuple = ()
 
@@ -52,19 +57,28 @@ class WebCallSettings:
             {k: s[k] for k in ("urls", "username", "credential") if k in s}
             for s in raw if isinstance(s, dict) and "urls" in s
         )
-        origins = tuple(o.strip() for o in os.getenv("WEBCALL_ALLOWED_ORIGINS", "").split(",") if o.strip())
+        origins_env = os.getenv("WEBCALL_ALLOWED_ORIGINS", "").strip()
+        if origins_env:
+            origins = tuple(o.strip() for o in origins_env.split(",") if o.strip())
+        else:
+            origins = (
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "http://localhost:4173",
+                "http://127.0.0.1:4173",
+            )
         return cls(
             host=os.getenv("WEBCALL_HOST", "0.0.0.0"),
-            port=_int("WEBCALL_PORT", 8443),
+            port=_int("WEBCALL_PORT", 8000),
             cert_file=os.getenv("WEBCALL_CERT_FILE", ""),
             key_file=os.getenv("WEBCALL_KEY_FILE", ""),
             static_dir=Path(os.getenv("WEBCALL_STATIC_DIR", str(PIPELINE_DIR / "web"))),
             audiosocket_host=os.getenv("WEBCALL_AUDIOSOCKET_HOST", "127.0.0.1"),
             audiosocket_port=_int("AST_BRIDGE_PORT", 9090),
-            max_calls=_int("WEBCALL_MAX_CALLS", 2),
-            per_ip_max=_int("WEBCALL_PER_IP_MAX", 1),
-            offers_per_minute=_int("WEBCALL_OFFERS_PER_MINUTE", 6),
-            max_seconds=_int("WEBCALL_MAX_SECONDS", 300),
+            max_calls=_int("WEBCALL_MAX_CALLS", 10),
+            per_ip_max=_int("WEBCALL_PER_IP_MAX", 3),
+            offers_per_minute=_int("WEBCALL_OFFERS_PER_MINUTE", 20),
+            max_seconds=_int("WEBCALL_MAX_SECONDS", 1800),
             connect_timeout=_int("WEBCALL_CONNECT_TIMEOUT", 20),
             allowed_origins=origins,
             trust_proxy=_flag("WEBCALL_TRUST_PROXY"),

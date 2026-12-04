@@ -57,31 +57,47 @@ from pipeline.server import AsteriskServer
 logger = logging.getLogger("agent")
 
 
+def _headless_mode() -> bool:
+    import os
+    return os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _ari_enabled() -> bool:
+    import os
+    return os.getenv("ARI_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+
+
 def validate_config() -> bool:
     """Validates required telephony and model settings before starting."""
+    headless = _headless_mode()
     missing = []
-    if not ARI_URL:
-        missing.append("ARI_URL")
-    if not ARI_USER:
-        missing.append("ARI_USER")
-    if not ARI_PASSWORD:
-        missing.append("ARI_PASSWORD")
-    if not STT_API_KEY:
-        missing.append("STT_API_KEY")
-    if not TTS_API_KEY:
-        missing.append("TTS_API_KEY")
+    if _ari_enabled():
+        if not ARI_URL:
+            missing.append("ARI_URL")
+        if not ARI_USER:
+            missing.append("ARI_USER")
+        if not ARI_PASSWORD:
+            missing.append("ARI_PASSWORD")
+    if not headless:
+        if not STT_API_KEY:
+            missing.append("STT_API_KEY")
+        if not TTS_API_KEY:
+            missing.append("TTS_API_KEY")
 
     if missing:
         logger.error(f"❌ Missing required environment configuration: {', '.join(missing)}")
         return False
 
     logger.info("⚙️ Telephony Configuration Validated:")
-    logger.info(f"   • ARI URL:        {ARI_URL} (App: {ARI_APP_NAME})")
+    if _ari_enabled():
+        logger.info(f"   • ARI URL:        {ARI_URL} (App: {ARI_APP_NAME})")
+    else:
+        logger.info("   • ARI:            Disabled (ARI_ENABLED=0 — WebRTC + AudioSocket mode)")
     logger.info(f"   • AudioSocket:    {AST_BRIDGE_HOST}:{AST_BRIDGE_PORT} (Advertised: {AST_BRIDGE_ADVERTISE_HOST})")
     logger.info(f"   • Audio Format:   8000 Hz Linear 16-bit PCM (slin)")
-    # LLM is decided once here, before any call starts; every call reuses this choice.
-    from models.llm_selector import get_llm_choice
-    logger.info(f"   • LLM:            {get_llm_choice().describe()}")
+    logger.info(f"   • Headless Mode:  {headless}")
+    from models.llm_selector import resolve_runtime_llm_choice
+    logger.info(f"   • Default LLM:    {resolve_runtime_llm_choice().describe()}")
     return True
 
 
@@ -93,7 +109,7 @@ async def run_asterisk_telephony_server() -> None:
         pass
 
     logger.info("=" * 70)
-    logger.info("🤖 Starting Agentic HR VoiceBot (Asterisk ARI + AudioSocket Telephony)")
+    logger.info("🤖 Starting Agentic VoiceBot (Headless Multi-Tenant + Asterisk AudioSocket)")
     logger.info("=" * 70)
 
     # 2. Validate configuration
@@ -105,18 +121,34 @@ async def run_asterisk_telephony_server() -> None:
         start_global_monitor()
         logger.info("📊 GlobalMonitorFSM started in background thread.")
 
-    # 4. Prewarm shared worker resources (DB and local LLM)
+    # 4. Prewarm shared worker resources (skip HR MySQL check in HEADLESS_MODE)
     try:
-        prewarm_worker_resources(run_startup_check)
+        prewarm_worker_resources(None if _headless_mode() else run_startup_check)
     except Exception as e:
         logger.warning(f"Startup prewarm notice: {e}")
 
-    # 5. Start email approval polling daemon
-    try:
-        start_email_approval_daemon(poll_interval=15)
-        logger.info("📧 Email approval daemon running (interval=15s).")
-    except Exception as e:
-        logger.warning(f"Email approval daemon notice: {e}")
+    # 5. Start email approval polling daemon only in legacy HR mode
+    if not _headless_mode():
+        try:
+            start_email_approval_daemon(poll_interval=15)
+            logger.info("📧 Email approval daemon running (interval=15s).")
+        except Exception as e:
+            logger.warning(f"Email approval daemon notice: {e}")
+
+    # 5b. Initialize encrypted replica store, vector store, and webhook DLQ worker
+    from runtime.replica_store import get_replica_store
+    from runtime.vector_store import get_vector_store
+    from runtime.webhooks import get_webhook_dispatcher
+
+    replica_store = get_replica_store()
+    vector_store = get_vector_store()
+    webhook_dispatcher = get_webhook_dispatcher()
+    webhook_dispatcher.start_dlq_worker()
+    logger.info(
+        "🗄️ Headless runtime initialized (synced_orgs=%d, synced_docs=%d).",
+        replica_store.synced_organization_count(),
+        vector_store.document_count(),
+    )
 
     # 6. Initialize and run Asterisk Telephony Server
     server = AsteriskServer()
@@ -198,6 +230,10 @@ async def run_asterisk_telephony_server() -> None:
                 await outbound_runner.cleanup()
             except Exception:
                 pass
+        try:
+            await webhook_dispatcher.stop_dlq_worker()
+        except Exception:
+            pass
         if server.http_session and not server.http_session.closed:
             await server.http_session.close()
         logger.info("✅ Asterisk Telephony Daemon stopped cleanly.")

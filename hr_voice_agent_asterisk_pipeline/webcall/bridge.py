@@ -2,14 +2,14 @@
 
 The bridge pretends to be Asterisk: it opens a TCP connection to AsteriskServer's AudioSocket
 port, sends the UUID handshake, then exchanges 20 ms 8 kHz PCM packets. AsteriskVoiceSession
-(STT, LLM, goals/FSM, RAG, TTS, recording) runs exactly as it does for a phone call.
+(STT, LLM, dynamic/synced goals, RAG, TTS, recording, webhooks) runs identically to a phone call.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import uuid
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 from audio.audiosocket import (
     TYPE_AUDIO,
@@ -31,12 +31,21 @@ DTMF_KEYS = frozenset("0123456789*#")
 
 
 class WebCallBridge:
-    def __init__(self, call_id: str, caller_label: str, settings: WebCallSettings,
-                 asterisk_server: Optional[object] = None) -> None:
+    def __init__(
+        self,
+        call_id: str,
+        caller_label: str,
+        settings: WebCallSettings,
+        asterisk_server: Optional[object] = None,
+        session_metadata: Optional[Dict[str, Any]] = None,
+        max_seconds: Optional[int] = None,
+    ) -> None:
         self.call_id = call_id
         self.caller_label = caller_label
         self.settings = settings
         self.server = asterisk_server
+        self.session_metadata = dict(session_metadata or {})
+        self.max_seconds = int(max_seconds if max_seconds is not None else settings.max_seconds)
         self.outbound = FrameQueue()
         self.call_uuid = str(uuid.uuid4())
         self.reason = ""
@@ -60,9 +69,15 @@ class WebCallBridge:
                          self.call_id, s.audiosocket_host, s.audiosocket_port, exc)
             return await self.close("pipeline_unreachable")
 
-        if self.server is not None:   # AsteriskServer reads channel_callers[channel_id] on handshake (channel_id == uuid)
+        if self.server is not None:   # AsteriskServer reads channel_callers & web_call_metadata on handshake
             self.server.channel_callers[self.call_uuid] = self.caller_label
             self.server.web_bridges[self.call_uuid] = self     # lets the coordinator transfer find this call
+            if hasattr(self.server, "web_call_metadata"):
+                meta = dict(self.session_metadata)
+                meta.setdefault("external_call_id", self.call_id)
+                meta.setdefault("caller_handle", self.caller_label)
+                meta.setdefault("channel_type", "WEB_VOICE_CHAT")
+                self.server.web_call_metadata[self.call_uuid] = meta
         self._writer.write(encode_packet(TYPE_UUID, uuid.UUID(self.call_uuid).bytes))
         await self._writer.drain()
         logger.info("📞 [WebCall %s] connected to pipeline as %s (uuid %s)",
@@ -164,7 +179,7 @@ class WebCallBridge:
                 pass
 
     async def _watchdog(self) -> str:
-        await asyncio.sleep(self.settings.max_seconds)
+        await asyncio.sleep(self.max_seconds)
         return "time_limit"
 
     def send_digit(self, digit: str) -> bool:
@@ -200,6 +215,8 @@ class WebCallBridge:
                 pass
         if self.server is not None:
             self.server.web_bridges.pop(self.call_uuid, None)
+            if hasattr(self.server, "web_call_metadata"):
+                self.server.web_call_metadata.pop(self.call_uuid, None)
             transfers = getattr(self.server, "transfers", None)
             if transfers is not None:                      # browser left while talking to the coordinator: drop that leg
                 try:
@@ -210,7 +227,7 @@ class WebCallBridge:
             self.server.channel_callers.pop(self.call_uuid, None)
             if session is not None and getattr(session, "running", False):
                 try:
-                    await asyncio.wait_for(session.hangup(), timeout=3)
+                    await asyncio.wait_for(session.hangup(), timeout=15)
                 except Exception:
                     pass
         self.outbound.clear()

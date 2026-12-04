@@ -63,22 +63,32 @@ class SarvamTranslator:
         numerals_format: str = "international",
         model: str = "mayura:v1",
         timeout_seconds: float = 3.0,
+        allow_env_fallback: Optional[bool] = None,
     ) -> None:
         import os
-        self.api_key = (
-            api_key
-            or os.getenv("TRANSLATOR_API_KEY")
-            or os.getenv("SARVAM_TRANSLATOR_API_KEY")
-            or os.getenv("MULTI_TTS_API_KEY")
-            or os.getenv("SARVAM_API_KEY")
-        )
+        from models.llm_selector import is_headless_mode
+
+        use_env = (not is_headless_mode()) if allow_env_fallback is None else bool(allow_env_fallback)
+        if use_env:
+            self.api_key = (
+                api_key
+                or os.getenv("TRANSLATOR_API_KEY")
+                or os.getenv("SARVAM_TRANSLATOR_API_KEY")
+                or os.getenv("MULTI_TTS_API_KEY")
+                or os.getenv("SARVAM_API_KEY")
+            )
+            self.mode = os.getenv("TRANSLATION_MODE", mode)
+            self.numerals_format = os.getenv("TRANSLATION_NUMERALS_FORMAT", numerals_format)
+            self.model = os.getenv("TRANSLATOR_MODEL", model)
+        else:
+            self.api_key = (api_key or "").strip() or None
+            self.mode = mode
+            self.numerals_format = numerals_format
+            self.model = model
         self.target_lang = normalize_lang_code(target_lang)
         self.source_lang = normalize_lang_code(source_lang)
         self.enabled = enabled
         self.speaker_gender = speaker_gender
-        self.mode = os.getenv("TRANSLATION_MODE", mode)
-        self.numerals_format = os.getenv("TRANSLATION_NUMERALS_FORMAT", numerals_format)
-        self.model = os.getenv("TRANSLATOR_MODEL", model)
         self.timeout_seconds = timeout_seconds
         self.last_duration_ms: float = 0.0
 

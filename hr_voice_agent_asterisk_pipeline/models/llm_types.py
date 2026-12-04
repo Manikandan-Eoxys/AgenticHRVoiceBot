@@ -186,6 +186,10 @@ class ToolContext:
     def parse_function_tools(self, format: str = "openai") -> List[Dict[str, Any]]:
         schemas: List[Dict[str, Any]] = []
         for t in self.tools:
+            explicit = getattr(t, "__tool_schema__", None)
+            if isinstance(explicit, dict) and explicit.get("type") == "function":
+                schemas.append(explicit)
+                continue
             info = getattr(t, "info", None)
             name = getattr(info, "name", getattr(t, "__name__", "unknown"))
             desc = getattr(info, "description", inspect.getdoc(t) or "")
@@ -333,13 +337,19 @@ class OpenAICompatibleStream(LLMStream["OpenAICompatibleLLM"]):
             "Content-Type": "application/json",
         }
         messages, _ = self._chat_ctx.to_provider_format("openai")
-        max_tokens = int(os.getenv("LLM_MAX_TOKENS", "350"))
+        max_tokens = (
+            int(self._llm.max_tokens)
+            if getattr(self._llm, "max_tokens", None) is not None
+            else int(os.getenv("LLM_MAX_TOKENS", "350"))
+        )
         payload: Dict[str, Any] = {
             "model": self._llm.model,
             "messages": messages,
             "stream": True,
             "max_tokens": max_tokens,
         }
+        if getattr(self._llm, "temperature", None) is not None:
+            payload["temperature"] = float(self._llm.temperature)
         if self._tools:
             tools_schema = ToolContext(self._tools).parse_function_tools("openai")
             if tools_schema:
@@ -398,10 +408,19 @@ class OpenAICompatibleStream(LLMStream["OpenAICompatibleLLM"]):
 class OpenAICompatibleLLM(LLM):
     """OpenAI-compatible cloud LLM (OpenRouter, Groq, OpenAI)."""
 
-    def __init__(self, model: str, api_key: str, base_url: str = "https://api.openai.com/v1"):
+    def __init__(
+        self,
+        model: str,
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ):
         self._model = model
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self.temperature = temperature
+        self.max_tokens = max_tokens
 
     @property
     def model(self) -> str:
