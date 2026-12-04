@@ -61,43 +61,6 @@ def clean_tts_text(text: str) -> str:
     return t
 
 
-def chunk_text_for_sarvam(text: str, max_chars: int = 400) -> list[str]:
-    """
-    Splits long text into chunks <= max_chars respecting sentence boundaries.
-    Sarvam AI Bulbul enforces a strict 500 character limit per input chunk.
-    """
-    if len(text) <= max_chars:
-        return [text]
-
-    chunks = []
-    parts = re.split(r"([.!?;।\n]+)", text)
-    current = ""
-    for part in parts:
-        if not part:
-            continue
-        if len(current) + len(part) <= max_chars:
-            current += part
-        else:
-            if current.strip():
-                chunks.append(current.strip())
-            if len(part) > max_chars:
-                words = part.split(" ")
-                sub = ""
-                for w in words:
-                    if len(sub) + len(w) + 1 <= max_chars:
-                        sub = f"{sub} {w}".strip()
-                    else:
-                        if sub:
-                            chunks.append(sub)
-                        sub = w
-                current = sub
-            else:
-                current = part
-    if current.strip():
-        chunks.append(current.strip())
-    return [c for c in chunks if c.strip()]
-
-
 class StreamingTTSClient:
     """
     Synthesizes text into 8000 Hz 16-bit linear PCM and feeds AudioSocketWriterQueue.
@@ -111,16 +74,10 @@ class StreamingTTSClient:
         model: str = "aura-2-thalia-en",
         provider: str = "deepgram",
         voice: str = "",
-        sarvam_api_key: Optional[str] = None,
-        sarvam_speaker: str = "ritu_hi_customer",
-        sarvam_model: str = "bulbul:v4-flash",
-        sarvam_language_code: str = "hi-IN",
-        sarvam_pace: Optional[float] = None,
-        multi_tts_api_key: Optional[str] = None,
-        multi_tts_speaker: Optional[str] = None,
-        multi_tts_model: Optional[str] = None,
-        multi_tts_language_code: Optional[str] = None,
-        multi_tts_pace: Optional[float] = None,
+        local_tts_url: Optional[str] = None,
+        local_tts_speaker: Optional[str] = None,
+        edge_voice: Optional[str] = None,
+        edge_rate: Optional[str] = None,
     ) -> None:
         self.api_key = api_key
         self.audio_queue = audio_queue
@@ -128,12 +85,10 @@ class StreamingTTSClient:
         self.model = model
         self.provider = (provider or "deepgram").strip().lower()
         self.voice = voice
-        self.sarvam_api_key = multi_tts_api_key or sarvam_api_key
-        self.sarvam_speaker = multi_tts_speaker or sarvam_speaker
-        self.sarvam_model = multi_tts_model or sarvam_model
-        self.sarvam_language_code = multi_tts_language_code or sarvam_language_code
-        pace_val = multi_tts_pace if multi_tts_pace is not None else sarvam_pace
-        self.sarvam_pace = pace_val if pace_val is not None else float(os.getenv("MULTI_TTS_PACE", "1.0"))
+        self.local_tts_url = local_tts_url or os.getenv("LOCAL_TTS_URL", "http://127.0.0.1:8005/tts/synthesize")
+        self.local_tts_speaker = local_tts_speaker or os.getenv("LOCAL_TTS_SPEAKER", "female")
+        self.edge_voice = edge_voice or os.getenv("EDGE_TTS_VOICE", "kn-IN-SapnaNeural")
+        self.edge_rate = edge_rate or os.getenv("EDGE_TTS_RATE", "+0%")
         self.last_tts_duration_ms: float = 0.0
         self.on_first_audio_chunk: Optional[Callable[[], None]] = None
 
@@ -214,8 +169,12 @@ class StreamingTTSClient:
         if not cleaned:
             return
 
-        if self.provider in ("sarvam", "multi", "multilingual") and self.sarvam_api_key:
-            await self._speak_sarvam(cleaned)
+        if self.provider in ("edge", "edge_tts", "edge-tts"):
+            await self._speak_edge_tts(cleaned)
+            return
+
+        if self.provider in ("indic_tts", "indic_fastpitch", "indic_parler", "indic", "local"):
+            await self._speak_indic_tts(cleaned)
             return
 
         self._cancelled = False
@@ -254,76 +213,144 @@ class StreamingTTSClient:
         finally:
             self._current_task = None
 
-    async def _speak_sarvam(self, text: str) -> None:
-        """Synthesizes text using Sarvam AI Bulbul TTS into 8000 Hz 16-bit PCM."""
+    async def _speak_edge_tts(self, text: str) -> None:
+        """Synthesizes text via Microsoft Edge TTS and decodes MP3 -> 8kHz 16-bit mono PCM."""
+        import edge_tts
+
+        self._cancelled = False
+        voice = self.edge_voice or self.voice or "kn-IN-SapnaNeural"
+        rate = self.edge_rate or "+0%"
+
+        try:
+            t0_tts = time.perf_counter()
+            logger.info(f"🔊 [Edge TTS Synthesizing ({voice})]: '{text[:60]}'...")
+            self._current_task = asyncio.current_task()
+
+            communicate = edge_tts.Communicate(text, voice=voice, rate=rate)
+            mp3_buf = bytearray()
+            async for chunk in communicate.stream():
+                if self._cancelled:
+                    return
+                if chunk.get("type") == "audio":
+                    mp3_buf.extend(chunk["data"])
+
+            if not mp3_buf or self._cancelled:
+                return
+
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "mp3",
+                "-i",
+                "pipe:0",
+                "-f",
+                "s16le",
+                "-acodec",
+                "pcm_s16le",
+                "-ac",
+                "1",
+                "-ar",
+                str(self.sample_rate),
+                "pipe:1",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            pcm_data, stderr_data = await proc.communicate(bytes(mp3_buf))
+            if proc.returncode != 0:
+                logger.error(f"❌ [Edge TTS ffmpeg error]: {stderr_data.decode(errors='ignore')}")
+                return
+
+            if not pcm_data or self._cancelled:
+                return
+
+            tts_elapsed_ms = (time.perf_counter() - t0_tts) * 1000.0
+            self.last_tts_duration_ms = tts_elapsed_ms
+            logger.info(
+                f"🔊 [Edge TTS Synthesized in {tts_elapsed_ms:.1f}ms ({voice})]: {len(pcm_data)} bytes"
+            )
+
+            if self.on_first_audio_chunk is not None:
+                try:
+                    self.on_first_audio_chunk()
+                except Exception:
+                    pass
+
+            chunk_size = int(self.sample_rate * 2 * 0.02)  # 320 bytes @ 8kHz 16-bit
+            for i in range(0, len(pcm_data), chunk_size):
+                if self._cancelled:
+                    break
+                self.audio_queue.enqueue_pcm(pcm_data[i : i + chunk_size])
+
+            if not self._cancelled:
+                self.audio_queue.flush()
+
+        except asyncio.CancelledError:
+            self._cancelled = True
+        except Exception as e:
+            logger.error(f"❌ [Edge TTS Exception]: {e}")
+        finally:
+            self._current_task = None
+
+    async def _speak_indic_tts(self, text: str) -> None:
+        """Synthesizes text via the local Indic-TTS server into 8000 Hz 16-bit PCM."""
         self._cancelled = False
         session = await self._get_session()
-        url = "https://api.sarvam.ai/text-to-speech"
-        headers = {
-            "api-subscription-key": self.sarvam_api_key or "",
-            "Content-Type": "application/json",
+        payload = {
+            "text": text,
+            "sample_rate": self.sample_rate,
         }
+        if self.local_tts_speaker:
+            payload["speaker"] = self.local_tts_speaker
 
-        chunks = chunk_text_for_sarvam(text, max_chars=400)
-        for chunk in chunks:
-            if self._cancelled:
-                break
+        try:
+            t0_tts = time.perf_counter()
+            logger.info(f"🔊 [Indic-TTS Synthesizing]: '{text[:60]}'...")
+            self._current_task = asyncio.current_task()
+            async with session.post(
+                self.local_tts_url,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    logger.error(f"❌ [Indic-TTS Error] Status {resp.status}: {body}")
+                    return
 
-            payload = {
-                "inputs": [chunk],
-                "target_language_code": self.sarvam_language_code,
-                "speaker": self.sarvam_speaker,
-                "speech_sample_rate": self.sample_rate,
-                "model": self.sarvam_model,
-                "pace": self.sarvam_pace,
-            }
+                pcm_data = await resp.read()
+                if not pcm_data or self._cancelled:
+                    return
 
-            try:
-                t0_tts = time.perf_counter()
-                logger.info(f"🔊 [Sarvam TTS Synthesizing ({self.sarvam_language_code}/{self.sarvam_speaker})]: '{chunk[:60]}'...")
-                self._current_task = asyncio.current_task()
-                async with session.post(url, headers=headers, json=payload) as resp:
-                    if resp.status not in (200, 201):
-                        body = await resp.text()
-                        logger.error(f"❌ [Sarvam TTS Error] Status {resp.status}: {body}")
-                        continue
+                tts_elapsed_ms = (time.perf_counter() - t0_tts) * 1000.0
+                self.last_tts_duration_ms = tts_elapsed_ms
+                logger.info(
+                    f"🔊 [Indic-TTS Synthesized in {tts_elapsed_ms:.1f}ms]: {len(pcm_data)} bytes"
+                )
 
-                    res_json = await resp.json()
-                    audios = res_json.get("audios", [])
-                    if not audios:
-                        logger.warning("⚠️ [Sarvam TTS] No audio returned.")
-                        continue
+                if self.on_first_audio_chunk is not None:
+                    try:
+                        self.on_first_audio_chunk()
+                    except Exception:
+                        pass
 
-                    wav_bytes = base64.b64decode(audios[0])
-                    with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
-                        pcm_data = wav_file.readframes(wav_file.getnframes())
+                chunk_size = int(self.sample_rate * 2 * 0.02)  # 320 bytes @ 8kHz 16-bit
+                for i in range(0, len(pcm_data), chunk_size):
+                    if self._cancelled:
+                        break
+                    self.audio_queue.enqueue_pcm(pcm_data[i : i + chunk_size])
 
-                    tts_elapsed_ms = (time.perf_counter() - t0_tts) * 1000
-                    self.last_tts_duration_ms = tts_elapsed_ms
-                    logger.info(f"🔊 [Sarvam TTS Synthesized in {tts_elapsed_ms:.1f}ms ({self.sarvam_language_code})]: {len(pcm_data)} bytes")
+                if not self._cancelled:
+                    self.audio_queue.flush()
 
-                    if self.on_first_audio_chunk is not None:
-                        try:
-                            self.on_first_audio_chunk()
-                        except Exception:
-                            pass
-
-                    chunk_size = int(self.sample_rate * 2 * 0.02)  # 320 bytes @ 8kHz 16-bit
-                    for i in range(0, len(pcm_data), chunk_size):
-                        if self._cancelled:
-                            break
-                        self.audio_queue.enqueue_pcm(pcm_data[i : i + chunk_size])
-
-                    if not self._cancelled:
-                        self.audio_queue.flush()
-
-            except asyncio.CancelledError:
-                self._cancelled = True
-                break
-            except Exception as e:
-                logger.error(f"❌ [Sarvam TTS Exception]: {e}")
-            finally:
-                self._current_task = None
+        except asyncio.CancelledError:
+            self._cancelled = True
+        except Exception as e:
+            logger.error(f"❌ [IndicParler TTS Exception]: {e}")
+        finally:
+            self._current_task = None
 
     async def speak_stream(self, token_generator: AsyncGenerator[str, None]) -> None:
         """

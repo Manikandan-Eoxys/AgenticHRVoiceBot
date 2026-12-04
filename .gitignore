@@ -60,3 +60,12 @@ hr_voice_agent/bin/lib/ollama/
 
 # web call dev certs
 hr_voice_agent_asterisk_pipeline/certs/
+
+cat >> .gitignore <<'EOF'
+
+# Python virtual environments
+.venv/
+.venv_*/
+venv/
+env/
+EOF

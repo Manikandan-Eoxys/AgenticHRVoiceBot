@@ -104,7 +104,30 @@ VALID_TICKET_CATEGORIES = {
 }
 
 
+_PRIORITY_ALIASES = {
+    "normal": "Normal",
+    "medium": "Normal",
+    "low": "Normal",
+    "standard": "Normal",
+    "regular": "Normal",
+    "urgent": "Urgent",
+    "high": "Urgent",
+    "critical": "Urgent",
+    "emergency": "Urgent",
+    "asap": "Urgent",
+    "immediate": "Urgent",
+    "confidential": "Confidential",
+    "sensitive": "Confidential",
+    "private": "Confidential",
+}
+
+
 class TicketService:
+
+    def _normalize_priority(self, priority: str) -> str:
+        """Map any priority label (e.g. 'High', 'Medium', 'urgent') to a DB-valid value."""
+        key = (priority or "").strip().lower()
+        return _PRIORITY_ALIASES.get(key, "Normal")
 
     def _query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         conn = get_db_connection()
@@ -182,6 +205,7 @@ class TicketService:
     ) -> dict:
         """Creates a new HR ticket in hr_tickets with a unique ticket number."""
         cat, t_type = self._match_category_and_type(category, ticket_type)
+        norm_priority = self._normalize_priority(priority)
 
         # Generate ticket reference e.g. TICK-2026-XXXX
         random_suffix = random.randint(1000, 9999)
@@ -198,7 +222,7 @@ class TicketService:
         ticket_id = self._execute(
             """INSERT INTO hr_tickets (ticket_number, employee_id, category, ticket_type, description, status, priority)
                VALUES (%s, %s, %s, %s, %s, 'Open', %s)""",
-            (ticket_number, str(employee_id), cat, t_type, description or "Assistance requested", priority)
+            (ticket_number, employee_id, cat, t_type, description or "Assistance requested", norm_priority)
         )
 
         friendly_type = t_type.replace("_", " ").title()
@@ -208,7 +232,7 @@ class TicketService:
             "ticket_number": ticket_number,
             "category": cat,
             "ticket_type": t_type,
-            "priority": priority,
+            "priority": norm_priority,
             "status": "Open",
             "message": f"I have created HR ticket {ticket_number} under {cat} for '{friendly_type}'. Our HR operations team will review this and follow up with you."
         }
@@ -221,7 +245,7 @@ class TicketService:
                    FROM hr_tickets
                    WHERE employee_id = %s AND LOWER(status) = %s
                    ORDER BY ticket_id DESC LIMIT 5""",
-                (str(employee_id), status_filter.lower())
+                (employee_id, status_filter.lower())
             )
         else:
             rows = self._query(
@@ -229,7 +253,7 @@ class TicketService:
                    FROM hr_tickets
                    WHERE employee_id = %s
                    ORDER BY ticket_id DESC LIMIT 5""",
-                (str(employee_id),)
+                (employee_id,)
             )
 
         if not rows:

@@ -1,7 +1,13 @@
 {
-  "extraPaths": [
-    "hr_voice_agent_asterisk_pipeline",
-    "hr_voice_agent_livekit_pipeline"
+  "executionEnvironments": [
+    {
+      "root": "hr_voice_agent_asterisk_pipeline",
+      "extraPaths": ["hr_voice_agent_asterisk_pipeline"]
+    },
+    {
+      "root": "hr_voice_agent_livekit_pipeline",
+      "extraPaths": ["hr_voice_agent_livekit_pipeline"]
+    }
   ],
   "venvPath": ".",
   "venv": ".venv",

@@ -44,8 +44,15 @@ from config import (
     AST_BRIDGE_HOST,
     AST_BRIDGE_ADVERTISE_HOST,
     AST_BRIDGE_PORT,
+    INDIC_CONFORMER_DIR,
+    INDIC_TRANS_ENABLED,
+    INDIC_TRANS_EN_INDIC_DIR,
+    INDIC_TRANS_INDIC_EN_DIR,
+    LOCAL_STT_LANGUAGE,
     STT_API_KEY,
+    STT_PROVIDER,
     TTS_API_KEY,
+    TTS_PROVIDER,
 )
 from controllers.agentVoiceController import prewarm_worker_resources
 from controllers.global_monitor_fsm import start_global_monitor, global_monitor_running
@@ -66,9 +73,9 @@ def validate_config() -> bool:
         missing.append("ARI_USER")
     if not ARI_PASSWORD:
         missing.append("ARI_PASSWORD")
-    if not STT_API_KEY:
+    if STT_PROVIDER not in ("indic", "indic_conformer", "local") and not STT_API_KEY:
         missing.append("STT_API_KEY")
-    if not TTS_API_KEY:
+    if TTS_PROVIDER not in ("edge", "edge_tts", "edge-tts", "indic", "indic_tts", "indic_fastpitch", "indic_parler", "local") and not TTS_API_KEY:
         missing.append("TTS_API_KEY")
 
     if missing:
@@ -105,11 +112,26 @@ async def run_asterisk_telephony_server() -> None:
         start_global_monitor()
         logger.info("📊 GlobalMonitorFSM started in background thread.")
 
-    # 4. Prewarm shared worker resources (DB and local LLM)
+    # 4. Prewarm shared worker resources (DB, local LLM, and in-process IndicConformer STT)
     try:
         prewarm_worker_resources(run_startup_check)
     except Exception as e:
         logger.warning(f"Startup prewarm notice: {e}")
+
+    if STT_PROVIDER in ("indic", "indic_conformer", "local"):
+        try:
+            from pipeline.indic_stt import load_indic_conformer
+            await asyncio.to_thread(load_indic_conformer, INDIC_CONFORMER_DIR)
+        except Exception as e:
+            logger.warning(f"IndicConformer STT prewarm notice: {e}")
+
+        if INDIC_TRANS_ENABLED and (LOCAL_STT_LANGUAGE or "en").split("-", 1)[0].lower() != "en":
+            try:
+                from services.indic_translator import load_indictrans2_model
+                await asyncio.to_thread(load_indictrans2_model, INDIC_TRANS_INDIC_EN_DIR)
+                await asyncio.to_thread(load_indictrans2_model, INDIC_TRANS_EN_INDIC_DIR)
+            except Exception as e:
+                logger.warning(f"IndicTrans2 prewarm notice: {e}")
 
     # 5. Start email approval polling daemon
     try:

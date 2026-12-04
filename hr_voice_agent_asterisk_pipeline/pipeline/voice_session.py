@@ -42,22 +42,17 @@ from config import (
     TTS_PROVIDER,
     TTS_MODEL,
     TTS_VOICE,
-    MULTI_STT_API_KEY,
-    MULTI_STT_MODEL,
-    MULTI_STT_LANGUAGE,
-    MULTI_TTS_API_KEY,
-    MULTI_TTS_MODEL,
-    MULTI_TTS_SPEAKER,
-    MULTI_TTS_LANGUAGE_CODE,
-    MULTI_TTS_PACE,
-    TRANSLATOR_API_KEY,
-    TRANSLATOR_MODEL,
-    TRANSLATION_MODE,
-    TRANSLATION_NUMERALS_FORMAT,
-    TRANSLATION_ENABLED,
-    PRIMARY_LANGUAGE,
     DEEPGRAM_LANGUAGE,
-    SARVAM_LANGUAGE_CODE,
+    INDIC_CONFORMER_DIR,
+    LOCAL_STT_LANGUAGE,
+    LOCAL_STT_DECODER,
+    LOCAL_TTS_URL,
+    LOCAL_TTS_SPEAKER,
+    EDGE_TTS_VOICE,
+    EDGE_TTS_RATE,
+    INDIC_TRANS_ENABLED,
+    INDIC_TRANS_EN_INDIC_DIR,
+    INDIC_TRANS_INDIC_EN_DIR,
     OLLAMA_MODEL,
     OLLAMA_BASE_URL,
     RAG_TIMEOUT,
@@ -96,10 +91,10 @@ from audio.audiosocket import (
     TYPE_UUID,
 )
 from pipeline.stt_client import StreamingSTTClient
-from pipeline.sarvam_stt import SarvamStreamingSTT
+from pipeline.indic_stt import IndicConformerSTT
 from models.llm_selector import build_llm, get_llm_choice
 from pipeline.tts_client import StreamingTTSClient
-from services.translator import SarvamTranslator
+from services.indic_translator import IndicTrans2Translator
 from session.context import (
     AsteriskJobContext,
     AsteriskRunContext,
@@ -311,26 +306,16 @@ class AsteriskVoiceSession(BaseTelephonySession):
             model=TTS_MODEL,
             provider=TTS_PROVIDER,
             voice=TTS_VOICE,
-            multi_tts_api_key=MULTI_TTS_API_KEY,
-            multi_tts_speaker=MULTI_TTS_SPEAKER,
-            multi_tts_model=MULTI_TTS_MODEL,
-            multi_tts_language_code=MULTI_TTS_LANGUAGE_CODE,
-            multi_tts_pace=MULTI_TTS_PACE,
+            local_tts_url=LOCAL_TTS_URL,
+            local_tts_speaker=LOCAL_TTS_SPEAKER,
+            edge_voice=EDGE_TTS_VOICE,
+            edge_rate=EDGE_TTS_RATE,
         )
-        # Cascaded Multilingual Translation (Approach 2)
-        multilingual_target = (
-            MULTI_TTS_LANGUAGE_CODE
-            if TTS_PROVIDER in ("sarvam", "multi", "multilingual")
-            else (PRIMARY_LANGUAGE or "en")
-        )
-        self.translator = SarvamTranslator(
-            api_key=TRANSLATOR_API_KEY,
-            target_lang=multilingual_target,
-            source_lang="en-IN",
-            enabled=TRANSLATION_ENABLED,
-            mode=TRANSLATION_MODE,
-            numerals_format=TRANSLATION_NUMERALS_FORMAT,
-            model=TRANSLATOR_MODEL,
+        self.translator = IndicTrans2Translator(
+            en_indic_dir=INDIC_TRANS_EN_INDIC_DIR,
+            indic_en_dir=INDIC_TRANS_INDIC_EN_DIR,
+            target_lang=LOCAL_STT_LANGUAGE if STT_PROVIDER in ("indic", "indic_conformer", "local") else "en",
+            enabled=INDIC_TRANS_ENABLED,
         )
         self.stt: Optional[Any] = None
         self.dtmf_detector = InBandDtmfDetector8k(sample_rate=self.sample_rate)
@@ -463,20 +448,20 @@ class AsteriskVoiceSession(BaseTelephonySession):
         # handshake (which can take 5-15s from India to Deepgram) does NOT block the
         # greeting. The AudioSocket audio loop and TTS are independent of STT readiness;
         # send_audio() silently no-ops until the WebSocket is live.
-        if STT_PROVIDER in ("sarvam", "multi", "multilingual") and (MULTI_STT_API_KEY or STT_API_KEY):
-            stt_lang = MULTI_STT_LANGUAGE or STT_LANGUAGE or "hi-IN"
-            stt_model = MULTI_STT_MODEL or "saaras:v3"
-            logger.info(f"🎙️ [VoiceSession] Using SarvamStreamingSTT (model={stt_model}, lang={stt_lang})")
-            self.stt = SarvamStreamingSTT(
-                api_key=MULTI_STT_API_KEY or STT_API_KEY or "",
+        if STT_PROVIDER in ("indic", "indic_conformer", "local"):
+            logger.info(
+                f"🎙️ [VoiceSession] Using IndicConformerSTT (lang={LOCAL_STT_LANGUAGE}, decoder={LOCAL_STT_DECODER})"
+            )
+            self.stt = IndicConformerSTT(
+                model_dir=INDIC_CONFORMER_DIR,
                 sample_rate=self.sample_rate,
-                model=stt_model,
-                language=stt_lang,
+                language=LOCAL_STT_LANGUAGE or STT_LANGUAGE or "hi",
+                decoder=LOCAL_STT_DECODER or "ctc",
                 on_speech_started=self._on_user_speech_started,
                 on_interim=self._on_user_interim_transcript,
                 on_speech_final=self._on_user_speech_final,
             )
-            asyncio.create_task(self.stt.start(), name="SarvamSTTConnect")
+            asyncio.create_task(self.stt.start(), name="IndicConformerSTTConnect")
         else:
             self.stt = StreamingSTTClient(
                 api_key=STT_API_KEY or "",
@@ -495,23 +480,48 @@ class AsteriskVoiceSession(BaseTelephonySession):
         # Play initial agent greeting — fires immediately after the ARI bridge settles
         asyncio.create_task(self._play_greeting())
 
+    def _active_indic_lang(self) -> str:
+        if STT_PROVIDER not in ("indic", "indic_conformer", "local"):
+            return "en"
+        return (LOCAL_STT_LANGUAGE or "en").split("-", 1)[0].strip().lower()
+
     def _build_system_prompt(self, today_str: str) -> str:
         """Inbound prompt for inbound/assistant calls; the matching outbound prompt for employee outbound calls."""
         m = self.call_metadata
         name = m.get("employee_name") or "the employee"
         emp_id = m.get("employee_id") or ""
         if self.call_type == "leave_verification":
-            return OUTBOUND_LEAVE_VERIFICATION_INSTRUCTIONS.format(
+            prompt = OUTBOUND_LEAVE_VERIFICATION_INSTRUCTIONS.format(
                 employee_name=name, employee_id=emp_id, today_str=today_str)
-        if self.call_type in ("scheduled_reminder", "policy_acknowledgement"):
-            return OUTBOUND_REMINDER_INSTRUCTIONS.format(
+        elif self.call_type in ("scheduled_reminder", "policy_acknowledgement"):
+            prompt = OUTBOUND_REMINDER_INSTRUCTIONS.format(
                 employee_name=name, employee_id=emp_id, today_str=today_str,
                 reminder_prompt=m.get("reminder_prompt") or "A general reminder from HR.")
-        llm = getattr(self, "llm", None)
-        is_local_only = getattr(llm, "provider", "") == "ollama" or isinstance(llm, OllamaLLM)
-        if is_local_only:
-            return INBOUND_INSTRUCTIONS_LOCAL.format(today_str=today_str)
-        return INBOUND_INSTRUCTIONS.format(today_str=today_str)
+        else:
+            llm = getattr(self, "llm", None)
+            is_local_only = getattr(llm, "provider", "") == "ollama" or isinstance(llm, OllamaLLM)
+            if is_local_only:
+                prompt = INBOUND_INSTRUCTIONS_LOCAL.format(today_str=today_str)
+            else:
+                prompt = INBOUND_INSTRUCTIONS.format(today_str=today_str)
+
+        lang_names = {
+            "kn": "Kannada",
+            "hi": "Hindi",
+            "ta": "Tamil",
+            "te": "Telugu",
+            "ml": "Malayalam",
+        }
+        lang_code = self._active_indic_lang()
+        translator_active = getattr(self, "translator", None) and self.translator.is_active
+        if lang_code in lang_names and not translator_active:
+            lang_name = lang_names[lang_code]
+            prompt += (
+                f"\n\nLANGUAGE REQUIREMENT: Always respond naturally in {lang_name} "
+                f"(using {lang_name} script), keeping responses concise for voice. "
+                f"Keep tool names and JSON arguments in English."
+            )
+        return prompt
 
     def _opening_line(self) -> str:
         """First thing the agent says: a welcome for inbound calls, an introduction for outbound calls."""
@@ -524,10 +534,29 @@ class AsteriskVoiceSession(BaseTelephonySession):
             return "Hello! This is the Eoxys HR voice assistant calling. How can I help you today?"
         return "Hello! Welcome to Eoxys HR voice assistant. Please say or enter your employee ID to get started."
 
+    def _localize_verify_prompt(self, verify_speech: str) -> str:
+        """Formats 'This is employee ID X, Name — is that correct?' in the active Indic language."""
+        if getattr(self, "translator", None) and self.translator.is_active:
+            # IndicTrans2 will translate the English prompt cleanly in _speak_translated()
+            return verify_speech
+        lang_code = self._active_indic_lang()
+        m = re.search(r"ID\s+(\d+),\s*([^—\-\?]+)", verify_speech)
+        if not m or lang_code == "en":
+            return verify_speech
+        emp_id, name = m.group(1).strip(), m.group(2).strip()
+        templates = {
+            "kn": f"ಇದು ಉದ್ಯೋಗಿ ಐಡಿ {emp_id}, {name} — ಇದು ಸರಿಯೇ?",
+            "hi": f"यह कर्मचारी आईडी {emp_id}, {name} है — क्या यह सही है?",
+            "ta": f"இது பணியாளர் ஐடி {emp_id}, {name} — இது சரியா?",
+            "te": f"ఇది ఉద్యోగి ఐడి {emp_id}, {name} — ఇది సరైనదేనా?",
+            "ml": f"ഇത് ജീവനക്കാരന്റെ ഐഡി {emp_id}, {name} ആണ് — ഇത് ശരിയാണോ?",
+        }
+        return templates.get(lang_code, verify_speech)
+
     async def _speak_translated(self, english_text: str) -> None:
         """Translates English text to target language when translator is active, then speaks it."""
         to_speak = english_text
-        if self.translator and self.translator.is_active:
+        if getattr(self, "translator", None) and self.translator.is_active:
             to_speak = await self.translator.to_target(english_text)
         await self.tts.speak_text(to_speak)
         await self.tts.wait_for_playout()
@@ -538,50 +567,35 @@ class AsteriskVoiceSession(BaseTelephonySession):
         # before streaming audio — 0.3s was too short; Asterisk would drop frames
         # that arrived before the bridge channels were joined.
         await asyncio.sleep(1.5)
-        english_context = self._opening_line()
-        active_lang = (
-            MULTI_STT_LANGUAGE
-            or STT_LANGUAGE
-            or DEEPGRAM_LANGUAGE
-            or MULTI_TTS_LANGUAGE_CODE
-            or SARVAM_LANGUAGE_CODE
-            or PRIMARY_LANGUAGE
-            or ""
-        ).lower()
-        is_multilingual_tts = TTS_PROVIDER in ("sarvam", "multi", "multilingual")
-
-        if self.call_type == "inbound" and is_multilingual_tts:
-            if active_lang.startswith("ta"):
-                greeting = (
-                    "வணக்கம்! ஈயாக்சிஸ் மனிதவள குரல் உதவியாளருக்கு நல்வரவு. "
-                    "தொடர உங்கள் நான்கு இலக்க பணியாளர் அடையாள எண்ணைக் கூறவும்."
-                )
-            elif active_lang.startswith("kn"):
-                greeting = (
-                    "ನಮಸ್ಕಾರ! ಇಆಕ್ಸಿಸ್ ಎಚ್ಆರ್ ವಾಯ್ಸ್ ಅಸಿಸ್ಟೆಂಟ್‌ಗೆ ಸುಸ್ವಾಗತ. "
-                    "ದಯವಿಟ್ಟು ನಿಮ್ಮ ನಾಲ್ಕು ಅಂಕಿಯ ಉದ್ಯೋಗಿ ಐಡಿಯನ್ನು ತಿಳಿಸಿ."
-                )
-            elif active_lang.startswith("hi"):
-                greeting = (
-                    "नमस्ते! ईऑक्सिस एचआर वॉयस असिस्टेंट में आपका स्वागत है। "
-                    "आगे बढ़ने के लिए कृपया अपना 4-अंकों का कर्मचारी आईडी बताएं या दर्ज करें।"
-                )
-            elif active_lang.startswith("te"):
-                greeting = (
-                    "నమస్కారం! ఈఆక్సిస్ హెచ్ఆర్ వాయిస్ అసిస్టెంట్‌కు స్వాగతం. "
-                    "దయచేసి కొనసాగడానికి మీ నాలుగు అంకెల ఉద్యోగి ఐడిని చెప్పండి లేదా నమోదు చేయండి."
-                )
-            elif self.translator and self.translator.is_active:
-                greeting = await self.translator.to_target(english_context)
-            else:
-                greeting = english_context
-        elif is_multilingual_tts and self.translator and self.translator.is_active:
-            greeting = await self.translator.to_target(english_context)
+        local_greetings = {
+            "kn": (
+                "ನಮಸ್ಕಾರ! ಇಆಕ್ಸಿಸ್ ಎಚ್‌ಆರ್ ವಾಯ್ಸ್ ಅಸಿಸ್ಟೆಂಟ್‌ಗೆ ಸ್ವಾಗತ. "
+                "ಮುಂದುವರೆಯಲು ದಯವಿಟ್ಟು ನಿಮ್ಮ ನಾಲ್ಕು ಅಂಕಿಯ ಉದ್ಯೋಗಿ ಐಡಿಯನ್ನು ಹೇಳಿ ಅಥವಾ ನಮೂದಿಸಿ."
+            ),
+            "hi": (
+                "नमस्ते! ईऑक्सिस एचआर वॉयस असिस्टेंट में आपका स्वागत है। "
+                "आगे बढ़ने के लिए कृपया अपना चार अंकों का कर्मचारी आईडी बताएं या दर्ज करें।"
+            ),
+            "ta": (
+                "வணக்கம்! ஈயாக்சிஸ் மனிதவள குரல் உதவியாளருக்கு நல்வரவு. "
+                "தொடர உங்கள் நான்கு இலக்க பணியாளர் அடையாள எண்ணைக் கூறவும்."
+            ),
+            "te": (
+                "నమస్కారం! ఈఆక్సిస్ హెచ్ఆర్ వాయిస్ అసిస్టెంట్‌కు స్వాగతం. "
+                "కొనసాగడానికి దయచేసి మీ నాలుగు అంకెల ఉద్యోగి ఐడిని చెప్పండి లేదా నమోదు చేయండి."
+            ),
+            "ml": (
+                "നമസ്കാരം! ഇഓക്സിസ് എച്ച്ആർ വോയ്സ് അസിസ്റ്റന്റിലേക്ക് സ്വാഗതം. "
+                "തുടരുന്നതിന് ദയവായി നിങ്ങളുടെ നാലക്ക ജീവനക്കാരന്റെ ഐഡി പറയുക അല്ലെങ്കിൽ നൽകുക."
+            ),
+        }
+        lang_code = self._active_indic_lang()
+        if self.call_type == "inbound" and lang_code in local_greetings:
+            greeting = local_greetings[lang_code]
         else:
-            greeting = english_context
+            greeting = self._opening_line()
 
-        # In Approach 2, store the English context in chat_ctx so LLM reasoning remains 100% English
-        self.chat_ctx.add_message(role="assistant", content=english_context)
+        self.chat_ctx.add_message(role="assistant", content=greeting)
         self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {greeting}")
         self._update_state("speaking")   # set state + speaking_start_time before TTS starts
         await self.tts.speak_text(greeting)
@@ -619,9 +633,12 @@ class AsteriskVoiceSession(BaseTelephonySession):
             self._agent_audio_buffer.append(frame)
 
     def _update_state(self, new_state: str) -> None:
+        prev_state = getattr(self, "agent_state", "")
         self.agent_state = new_state
         if new_state == "speaking":
             self._speaking_start_time = time.monotonic()
+        elif prev_state == "speaking":
+            self._speaking_ended_at = time.monotonic()
         self.voice_controller.on_agent_substate_changed(new_state)
 
     # ── BaseTelephonySession abstract method implementations ─────────────────
@@ -680,8 +697,12 @@ class AsteriskVoiceSession(BaseTelephonySession):
         """
         if self.agent_state == "speaking":
             elapsed_speaking = time.monotonic() - getattr(self, "_speaking_start_time", 0.0)
-            if elapsed_speaking < 2.0:
+            if elapsed_speaking < 1.5:
                 logger.debug(f"⚡ [Barge-In] Ignored onset acoustic reflection ({elapsed_speaking:.2f}s)")
+                return
+            if STT_PROVIDER in ("indic", "indic_conformer", "local"):
+                logger.info("⚡ [Barge-In] Caller spoke over agent -> interrupting agent speech.")
+                self.interrupt()
                 return
             # Mark candidate interruption time; will trigger interrupt if confirmed by words or DTMF
             self._vad_candidate_at = time.monotonic()
@@ -714,8 +735,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
     async def _on_dtmf_id_collected(self, emp_id: str) -> None:
         """Handles 4 digits collected from phone keypad."""
         logger.info(f"🔐 [DTMF Keypad] 4-digit employee ID entered: {emp_id}")
-        self.say(f"Thank you, I received employee ID {emp_id}. Let me verify your details.", allow_interruptions=False)
-        # Execute turn with synthesized text
+        # Execute turn directly (fast-path verifies ID in ~50ms without duplicate "Let me verify" speech)
         await self._process_user_turn(f"My employee ID is {emp_id}")
 
     async def _inbound_audio_loop(self) -> None:
@@ -731,9 +751,24 @@ class AsteriskVoiceSession(BaseTelephonySession):
                     break
 
                 elif msg_type == TYPE_AUDIO and payload:
-                    # 1. Forward raw PCM to Deepgram STT
+                    # 1. Forward raw PCM to STT.
+                    # While agent is speaking, suppress quiet acoustic echo (first 1.5s) and
+                    # require a higher RMS threshold (1200) afterward so real caller barge-in works.
                     if self.stt:
-                        await self.stt.send_audio(payload)
+                        if self.agent_state == "speaking":
+                            elapsed_speaking = time.monotonic() - getattr(self, "_speaking_start_time", 0.0)
+                            if elapsed_speaking < 1.5:
+                                if hasattr(self.stt, "reset"):
+                                    self.stt.reset()
+                            elif STT_PROVIDER in ("indic", "indic_conformer", "local"):
+                                await self.stt.send_audio(payload, threshold_override=1200.0)
+                            else:
+                                await self.stt.send_audio(payload)
+                        elif (time.monotonic() - getattr(self, "_speaking_ended_at", 0.0)) < 0.35:
+                            if hasattr(self.stt, "reset"):
+                                self.stt.reset()
+                        else:
+                            await self.stt.send_audio(payload)
 
                     # 2. In-band Goertzel DTMF detection & audio level diagnostics
                     samples = np.frombuffer(payload, dtype=np.int16)
@@ -846,19 +881,17 @@ class AsteriskVoiceSession(BaseTelephonySession):
 
     async def _speak_agent_stream(self, token_generator: AsyncGenerator[str, None]) -> str:
         """
-        Consumes streaming LLM tokens. If translation is active (Approach 2),
-        buffers tokens into sentences, translates each sentence to target language
-        via Sarvam Mayura, and speaks it via Sarvam Bulbul TTS.
-        Otherwise speaks raw English tokens directly via speak_stream.
-        Returns the complete generated English text.
+        Consumes streaming LLM tokens. If IndicTrans2 is active, translates each
+        sentence to the target Indic language before speaking.
         """
         reply_chunks: list[str] = []
 
-        if not (self.translator and self.translator.is_active):
+        if not (getattr(self, "translator", None) and self.translator.is_active):
             async def _forwarder():
                 async for tok in token_generator:
                     reply_chunks.append(tok)
                     yield tok
+
             await self.tts.speak_stream(_forwarder())
             await self.tts.wait_for_playout()
             return "".join(reply_chunks).strip()
@@ -879,14 +912,14 @@ class AsteriskVoiceSession(BaseTelephonySession):
                     buffer = parts[2]
                     if complete_sentence:
                         target_sentence = await self.translator.to_target(complete_sentence)
-                        logger.info(f"🌐 [Translator LLM -> TTS]: '{complete_sentence}' => '{target_sentence}'")
+                        logger.info(f"🌐 [IndicTrans2 LLM -> TTS]: '{complete_sentence}' => '{target_sentence}'")
                         await self.tts.speak_text(target_sentence)
                 else:
                     break
 
         if buffer.strip() and self.running:
             target_trailing = await self.translator.to_target(buffer.strip())
-            logger.info(f"🌐 [Translator LLM -> TTS Trailing]: '{buffer.strip()}' => '{target_trailing}'")
+            logger.info(f"🌐 [IndicTrans2 LLM -> TTS Trailing]: '{buffer.strip()}' => '{target_trailing}'")
             await self.tts.speak_text(target_trailing)
 
         await self.tts.wait_for_playout()
@@ -897,11 +930,10 @@ class AsteriskVoiceSession(BaseTelephonySession):
         logger.info(f"🗣️ [Caller Turn]: '{user_text}'")
         self._update_state("thinking")
 
-        # ── Step A: Multilingual Input Translation (Caller Speech -> English) ──
         english_user_text = user_text
-        if self.translator and self.translator.is_active:
+        if getattr(self, "translator", None) and self.translator.is_active and not user_text.isascii():
             english_user_text = await self.translator.to_english(user_text)
-            logger.info(f"🌐 [Translator STT -> LLM]: '{user_text}' => '{english_user_text}'")
+            logger.info(f"🌐 [IndicTrans2 STT -> LLM]: '{user_text}' => '{english_user_text}'")
 
         # 0a. Instant Spoken Employee ID Fast-Path (eliminates LLM delay for 4-digit ID)
         if not self.verified_employee_id and not getattr(self, "_candidate_employee_id", None):
@@ -929,7 +961,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
                     logger.info(f"✅ [Fast-Path Tool Result] get_employee_by_id -> {res_content[:100]}")
                     verify_match = re.search(r"VERIFY WITH CALLER:\s*([^?]+\?)", res_content)
                     if verify_match:
-                        verify_speech = verify_match.group(1).strip()
+                        verify_speech = self._localize_verify_prompt(verify_match.group(1).strip())
                         self._candidate_employee_id = candidate_id
                         name_match = re.search(r"ID \d+,\s*([^—\-\?]+)", verify_speech)
                         if name_match:
@@ -951,9 +983,19 @@ class AsteriskVoiceSession(BaseTelephonySession):
                 "yes", "yeah", "yep", "ok", "okay", "thats me", "that is me",
                 "correct", "thats correct", "that is correct", "yes correct",
                 "right", "thats right", "that is right",
-                "sure", "it is me", "yes that is me", "yes thats me", "yes it is", "i am", "yes i am"
+                "sure", "it is me", "yes that is me", "yes thats me", "yes it is", "i am", "yes i am",
+                "ಎಸ್", "ಯಸ್", "ಹೌದು", "ಸರಿ", "ಹೌದು ನಾನೇ",
+                "हां", "हाँ", "जी", "जी हां", "सही है",
+                "ஆம்", "ஆமா", "சரி",
+                "అవును", "సరే",
             }
-            denials = {"no", "nope", "not me", "wrong", "thats not me", "that is not me", "incorrect"}
+            denials = {
+                "no", "nope", "not me", "wrong", "thats not me", "that is not me", "incorrect",
+                "ಇಲ್ಲ", "ನಾನಲ್ಲ", "ತಪ್ಪು",
+                "नहीं", "नही", "गलत",
+                "இல்லை", "தவறு",
+                "కాదు", "తప్పు",
+            }
 
             is_affirmation = any(aff == cleaned_user or cleaned_user.startswith(aff + " ") for aff in affirmations)
             is_denial = any(den == cleaned_user or cleaned_user.startswith(den + " ") for den in denials)
@@ -1013,11 +1055,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
 
         # 2. Append User Message
         self.chat_ctx.add_message(role="user", content=english_user_text)
-        if english_user_text != user_text:
-            self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [User ({self.translator.target_lang})]: {user_text}")
-            self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [User (EN)]: {english_user_text}")
-        else:
-            self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [User]: {user_text}")
+        self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [User]: {user_text}")
         if rag_context_msg:
             # Inject as "user" system note — NOT "assistant" (which causes LLM to speak it aloud)
             self.chat_ctx.add_message(role="user", content=rag_context_msg)
@@ -1098,15 +1136,23 @@ class AsteriskVoiceSession(BaseTelephonySession):
 
                     # Premature Hangup Guard: Prevent model from calling end_call when caller just declined a proposal
                     if fn_name == "end_call":
-                        # Strip punctuation so "No. Thank you." matches "no thank you"
-                        caller_words = re.sub(r'[^\w\s]', '', (english_user_text or user_text or "").lower()).strip()
+                        # Check both translated English text and original caller text
+                        caller_words = re.sub(r'[^\w\s]', '', (english_user_text or "").lower()).strip()
+                        orig_words = re.sub(r'[^\w\s]', '', (user_text or "").lower()).strip()
+                        combined_words = f"{caller_words} {orig_words}".strip()
                         explicit_end = any(
-                            k in caller_words
+                            k in combined_words
                             for k in (
                                 "bye", "goodbye", "end call", "hang up", "disconnect",
                                 "that's all", "thats all", "no thank you", "no thanks",
                                 "nothing else", "i'm done", "im done", "no more questions",
-                                "that is all"
+                                "that is all", "thats enough", "that is enough", "enough is enough",
+                                "ಇಷ್ಟ ಸಾಕು", "ಇಷ್ಟೇ ಸಾಕು", "ಸಾಕು", "ಇಲ್ಲ ಬೇಡ",
+                                "ಏನೂ ಇಲ್ಲ", "ಏನು ಇಲ್ಲ", "ಬೇರೆ ಏನೂ ಇಲ್ಲ", "ಇಲ್ಲ ಏನೂ ಇಲ್ಲ", "ಇಲ್ಲ ಏನು ಇಲ್ಲ",
+                                "ಬೇಡ", "ಧನ್ಯವಾದಗಳು", "ಬೈ",
+                                "कुछ नहीं", "और कुछ नहीं", "धन्यवाद", "अलविदा",
+                                "வேறொன்றுமில்லை", "வேண்டாம்", "நன்றி",
+                                "ఏమీ లేదు", "వద్దు", "ధన్యవాదాలు",
                             )
                         )
                         last_assistant_msg = ""
@@ -1116,12 +1162,24 @@ class AsteriskVoiceSession(BaseTelephonySession):
                                 break
                         asked_anything_else = any(
                             phrase in last_assistant_msg
-                            for phrase in ("anything else", "any other", "further help", "else i can")
+                            for phrase in (
+                                "anything else", "any other", "further help", "else i can", "assist you with",
+                                "ಸಹಾಯ", "ತಿಳಿಯಲು", "ಮತ್ತೇನಾದರೂ", "ಇನ್ನೇನು", "ಇನ್ನೇನಾದರೂ",
+                                "और कुछ", "सहायता", "मदद",
+                                "வேறு ஏதாவது", "உதவி",
+                                "ఇంకేమైనా", "సహాయం",
+                            )
                         )
-                        declined_further_help = caller_words in (
-                            "no", "nope", "nah", "nothing", "not really", "no all good", "all good",
+                        declined_set = (
+                            "no", "no no", "nope", "nah", "nothing", "not really", "no all good", "all good",
                             "thank you", "thanks", "thanks a lot", "im good", "i am good", "no im good", "no i am good",
+                            "enough", "no thanks", "not needed",
+                            "ಇಲ್ಲ", "ಇಲ್ಲ ಬೇಡ", "ಏನೂ ಇಲ್ಲ", "ಏನು ಇಲ್ಲ", "ಬೇಡ", "ಧನ್ಯವಾದ", "ಧನ್ಯವಾದಗಳು", "ಸಾಕು",
+                            "नहीं", "कुछ नहीं", "ನಹಿ",
+                            "இல்லை", "வேண்டாம்",
+                            "లేదు", "వద్దు",
                         )
+                        declined_further_help = caller_words in declined_set or orig_words in declined_set
                         if not explicit_end and not (asked_anything_else and declined_further_help):
                             logger.info(f"🛡️ [Guardrail] Blocked unprompted end_call (caller said '{user_text}'). Guiding agent to offer further help.")
                             self.chat_ctx.add_message(
@@ -1209,7 +1267,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
                                 if fn_name in ("get_employee_by_id", "collect_employee_id_via_keypad") and "VERIFY WITH CALLER:" in str(res_content):
                                     verify_match = re.search(r"VERIFY WITH CALLER:\s*([^?]+\?)", str(res_content))
                                     if verify_match:
-                                        verify_speech = verify_match.group(1).strip()
+                                        verify_speech = self._localize_verify_prompt(verify_match.group(1).strip())
                                         await self._speak_translated(verify_speech)
                                         self.chat_ctx.add_message(role="assistant", content=verify_speech)
                                         self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {verify_speech}")
@@ -1344,6 +1402,14 @@ class AsteriskVoiceSession(BaseTelephonySession):
 
             # ── Single leave type balance ──────────────────────────────────────
             if tool_name == "get_leave_balance":
+                # Do not short-circuit if the caller is in the middle of applying for leave
+                recent_user = " ".join(
+                    (getattr(m, "content", "") or "").lower()
+                    for m in self.chat_ctx.items[-6:]
+                    if getattr(m, "role", None) == "user"
+                )
+                if any(w in recent_user for w in ("apply", "need", "want", "take", "request", "off", "tomorrow")):
+                    return None
                 m = re.search(r"(\d+)\s+(?:days?\s+)?(?:of\s+)?(.+?)(?:\s+leave)?\s+(?:available|remaining|left)", res, re.I)
                 if m:
                     return f"You have {m.group(1)} days of {m.group(2).strip()} leave available. Anything else?"
@@ -1477,12 +1543,10 @@ class AsteriskVoiceSession(BaseTelephonySession):
                 task.cancel()
             setattr(self, task_attr, None)
 
-        # Close STT, TTS, Translator, and RAG HTTP session
+        # Close STT, TTS, and RAG HTTP session
         if self.stt:
             await self.stt.close()
         await self.tts.close()
-        if hasattr(self, "translator") and self.translator:
-            await self.translator.close()
         if self._retriever is not None:
             try:
                 await self._retriever.close()

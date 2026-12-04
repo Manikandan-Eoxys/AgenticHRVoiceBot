@@ -329,7 +329,7 @@ class AgentToolsController:
         text = (user_text or "").lower()
         selected_goals = list(baseline_goals)
 
-        if any(w in text for w in ("leave", "vacation", "sick", "casual", "earned", "balance", "apply", "withdraw", "off")):
+        if any(w in text for w in ("leave", "vacation", "sick", "casual", "earned", "balance", "apply", "withdraw", "off", "holiday")):
             selected_goals.extend(["g02_leave_balance", "g03_leave_application", "g04_leave_status"])
 
         if any(w in text for w in ("attend", "punch", "regulariz", "swipe", "shift", "late", "wfh", "home", "remote")):

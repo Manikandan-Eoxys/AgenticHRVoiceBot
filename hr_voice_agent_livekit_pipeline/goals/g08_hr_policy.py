@@ -143,7 +143,7 @@ class HRPolicyService(GoalService):
         context: RunContext,
         employee_id: str = "",
     ) -> str:
-        """Raise an HR ticket for an issue that requires manual HR team action."""
+        """Raise an HR ticket for an issue that requires manual HR team action. Priority must be 'Normal', 'Urgent', or 'Confidential'."""
         self.log_action("raise_hr_ticket", category=category, ticket_type=ticket_type, priority=priority)
         err = require_verified(context, employee_id)
         if err:

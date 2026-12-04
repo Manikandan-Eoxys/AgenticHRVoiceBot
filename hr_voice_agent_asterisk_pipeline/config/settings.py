@@ -45,14 +45,17 @@ class Config:
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", None)
     OPENAI_MODEL   = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
  
-    OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", None)
-    OPENROUTER_MODEL   = os.getenv("OPENROUTER_MODEL", "qwen/qwen-2.5-72b-instruct")
+    LLM_MODEL          = os.getenv("LLM_MODEL", "").strip()
+    LLM_API_KEY        = os.getenv("LLM_API_KEY", None)
+    OPENROUTER_API_KEY = LLM_API_KEY or os.getenv("OPENROUTER_API_KEY", None)
+    OPENROUTER_MODEL   = LLM_MODEL or os.getenv("OPENROUTER_MODEL", "qwen/qwen-2.5-72b-instruct")
 
-    GROQ_API_KEY   = os.getenv("GROQ_API_KEY", None)
-    GROQ_MODEL     = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    GROQ_API_KEY   = LLM_API_KEY or os.getenv("GROQ_API_KEY", None)
+    GROQ_MODEL     = LLM_MODEL or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
  
     # Speech services (provider-neutral names)
     STT_API_KEY  = os.getenv("STT_API_KEY") or os.getenv("DEEPGRAM_API_KEY")
+    STT_PROVIDER = os.getenv("STT_PROVIDER", "deepgram").strip().lower()
     STT_MODEL    = os.getenv("STT_MODEL", "nova-3")
     STT_LANGUAGE = os.getenv("STT_LANGUAGE", "en")
     TTS_API_KEY  = os.getenv("TTS_API_KEY") or os.getenv("DEEPGRAM_API_KEY")
@@ -60,32 +63,22 @@ class Config:
     TTS_MODEL    = os.getenv("TTS_MODEL", "aura-2-thalia-en")
     TTS_VOICE    = os.getenv("TTS_VOICE", "")
 
-    # Multi-language (Sarvam STT / Translator / TTS)
-    MULTI_STT_API_KEY       = os.getenv("MULTI_STT_API_KEY") or STT_API_KEY
-    MULTI_STT_MODEL         = os.getenv("MULTI_STT_MODEL") or STT_MODEL or ("saaras:v3" if (os.getenv("MULTI_STT_API_KEY") or "").startswith("sk_") else "nova-3")
-    MULTI_STT_LANGUAGE      = os.getenv("MULTI_STT_LANGUAGE") or os.getenv("DEEPGRAM_LANGUAGE") or STT_LANGUAGE
-    STT_PROVIDER            = os.getenv("STT_PROVIDER", "sarvam" if (MULTI_STT_API_KEY or "").startswith("sk_") else "deepgram").strip().lower()
-
-    MULTI_TTS_API_KEY       = os.getenv("MULTI_TTS_API_KEY") or os.getenv("SARVAM_API_KEY") or TTS_API_KEY
-    MULTI_TTS_MODEL         = os.getenv("MULTI_TTS_MODEL") or os.getenv("SARVAM_MODEL", "bulbul:v4-flash")
-    MULTI_TTS_SPEAKER       = os.getenv("MULTI_TTS_SPEAKER") or os.getenv("SARVAM_SPEAKER") or TTS_VOICE or "ritu_hi_customer"
-    MULTI_TTS_LANGUAGE_CODE = os.getenv("MULTI_TTS_LANGUAGE_CODE") or os.getenv("SARVAM_LANGUAGE_CODE", "hi-IN")
-    MULTI_TTS_PACE          = float(os.getenv("MULTI_TTS_PACE", "1.0"))
-
-    TRANSLATOR_API_KEY          = os.getenv("TRANSLATOR_API_KEY") or os.getenv("SARVAM_TRANSLATOR_API_KEY") or MULTI_TTS_API_KEY
-    TRANSLATOR_MODEL            = os.getenv("TRANSLATOR_MODEL", "mayura:v1")
-    TRANSLATION_MODE            = os.getenv("TRANSLATION_MODE", "modern-colloquial")
-    TRANSLATION_NUMERALS_FORMAT = os.getenv("TRANSLATION_NUMERALS_FORMAT", "international")
-    TRANSLATION_ENABLED         = os.getenv("TRANSLATION_ENABLED", "true").strip().lower() in ("true", "1", "yes")
-    PRIMARY_LANGUAGE            = (os.getenv("PRIMARY_LANGUAGE") or (MULTI_STT_LANGUAGE[:2] if MULTI_STT_LANGUAGE else "en")).strip().lower()
-
     DEEPGRAM_API_KEY     = STT_API_KEY
     DEEPGRAM_MODEL       = STT_MODEL
     DEEPGRAM_LANGUAGE    = STT_LANGUAGE
-    SARVAM_API_KEY       = MULTI_TTS_API_KEY
-    SARVAM_SPEAKER       = MULTI_TTS_SPEAKER
-    SARVAM_MODEL         = MULTI_TTS_MODEL
-    SARVAM_LANGUAGE_CODE = MULTI_TTS_LANGUAGE_CODE
+
+    # Local Indic STT / Edge TTS
+    INDIC_CONFORMER_DIR   = os.getenv("INDIC_CONFORMER_DIR", "/home/eoxys/Downloads/indic-conformer-600m-multilingual").strip()
+    LOCAL_STT_URL         = os.getenv("LOCAL_STT_URL", "http://127.0.0.1:8005/stt/transcribe").strip()
+    LOCAL_STT_LANGUAGE    = os.getenv("LOCAL_STT_LANGUAGE", "hi").strip()
+    LOCAL_STT_DECODER     = os.getenv("LOCAL_STT_DECODER", "ctc").strip().lower()
+    LOCAL_TTS_URL         = os.getenv("LOCAL_TTS_URL", "http://127.0.0.1:8005/tts/synthesize").strip()
+    LOCAL_TTS_SPEAKER     = os.getenv("LOCAL_TTS_SPEAKER", "female").strip()
+    EDGE_TTS_VOICE        = os.getenv("EDGE_TTS_VOICE", "kn-IN-SapnaNeural").strip()
+    EDGE_TTS_RATE         = os.getenv("EDGE_TTS_RATE", "+0%").strip()
+    INDIC_TRANS_ENABLED      = os.getenv("INDIC_TRANS_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+    INDIC_TRANS_EN_INDIC_DIR = os.getenv("INDIC_TRANS_EN_INDIC_DIR", "/home/eoxys/Downloads/indictrans2-en-indic-dist-200M").strip()
+    INDIC_TRANS_INDIC_EN_DIR = os.getenv("INDIC_TRANS_INDIC_EN_DIR", "/home/eoxys/Downloads/indictrans2-indic-en-dist-200M").strip()
 
     # LLM selection: auto | local | openrouter | groq  (see llm_selector.py)
     LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
@@ -229,6 +222,7 @@ OLLAMA_MODEL    = Config.OLLAMA_MODEL
  
 OPENAI_API_KEY = Config.OPENAI_API_KEY
 OPENAI_MODEL   = Config.OPENAI_MODEL
+LLM_MODEL      = Config.LLM_MODEL
  
 OPENROUTER_API_KEY = Config.OPENROUTER_API_KEY
 OPENROUTER_MODEL   = Config.OPENROUTER_MODEL
@@ -303,26 +297,19 @@ OUTBOUND_API_KEY              = Config.OUTBOUND_API_KEY
 COORDINATOR_PHONE_NUMBER      = Config.COORDINATOR_PHONE_NUMBER
 COORDINATOR_DIAL_TIMEOUT_SECONDS = Config.COORDINATOR_DIAL_TIMEOUT_SECONDS
 
-# Multi-language & Translation
+# Speech provider settings
 STT_PROVIDER                = Config.STT_PROVIDER
-MULTI_STT_API_KEY           = Config.MULTI_STT_API_KEY
-MULTI_STT_MODEL             = Config.MULTI_STT_MODEL
-MULTI_STT_LANGUAGE          = Config.MULTI_STT_LANGUAGE
-MULTI_TTS_API_KEY           = Config.MULTI_TTS_API_KEY
-MULTI_TTS_MODEL             = Config.MULTI_TTS_MODEL
-MULTI_TTS_SPEAKER           = Config.MULTI_TTS_SPEAKER
-MULTI_TTS_LANGUAGE_CODE     = Config.MULTI_TTS_LANGUAGE_CODE
-MULTI_TTS_PACE              = Config.MULTI_TTS_PACE
-TRANSLATOR_API_KEY          = Config.TRANSLATOR_API_KEY
-TRANSLATOR_MODEL            = Config.TRANSLATOR_MODEL
-TRANSLATION_MODE            = Config.TRANSLATION_MODE
-TRANSLATION_NUMERALS_FORMAT = Config.TRANSLATION_NUMERALS_FORMAT
-TRANSLATION_ENABLED         = Config.TRANSLATION_ENABLED
-PRIMARY_LANGUAGE            = Config.PRIMARY_LANGUAGE
 DEEPGRAM_API_KEY            = Config.DEEPGRAM_API_KEY
 DEEPGRAM_MODEL              = Config.DEEPGRAM_MODEL
 DEEPGRAM_LANGUAGE           = Config.DEEPGRAM_LANGUAGE
-SARVAM_API_KEY              = Config.SARVAM_API_KEY
-SARVAM_SPEAKER              = Config.SARVAM_SPEAKER
-SARVAM_MODEL                = Config.SARVAM_MODEL
-SARVAM_LANGUAGE_CODE        = Config.SARVAM_LANGUAGE_CODE
+INDIC_CONFORMER_DIR         = Config.INDIC_CONFORMER_DIR
+LOCAL_STT_URL               = Config.LOCAL_STT_URL
+LOCAL_STT_LANGUAGE          = Config.LOCAL_STT_LANGUAGE
+LOCAL_STT_DECODER           = Config.LOCAL_STT_DECODER
+LOCAL_TTS_URL               = Config.LOCAL_TTS_URL
+LOCAL_TTS_SPEAKER           = Config.LOCAL_TTS_SPEAKER
+EDGE_TTS_VOICE              = Config.EDGE_TTS_VOICE
+EDGE_TTS_RATE               = Config.EDGE_TTS_RATE
+INDIC_TRANS_ENABLED         = Config.INDIC_TRANS_ENABLED
+INDIC_TRANS_EN_INDIC_DIR    = Config.INDIC_TRANS_EN_INDIC_DIR
+INDIC_TRANS_INDIC_EN_DIR    = Config.INDIC_TRANS_INDIC_EN_DIR
