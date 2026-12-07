@@ -56,9 +56,11 @@ from controllers.agentBuilderPagesController import pages_controller
 try:
     from routers.db_router import router as db_router
     from routers.developer_router import router as developer_router
+    from routers.guardrails_router import router as guardrails_router
 except ImportError:
     from agent_builder.backend.routers.db_router import router as db_router
     from agent_builder.backend.routers.developer_router import router as developer_router
+    from agent_builder.backend.routers.guardrails_router import router as guardrails_router
 
 # ---------------------------------------------------------------------------
 # App
@@ -102,6 +104,9 @@ app.include_router(db_router)
 
 # Developer Diagnostics & Profile: GET/POST /api/developer/*
 app.include_router(developer_router)
+
+# Guardrails: GET/POST/PUT/DELETE /api/guardrails
+app.include_router(guardrails_router)
 
 # SPA catch-all (MUST be last)
 pages_controller.mount_spa(app)
