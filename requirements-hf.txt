@@ -1,7 +1,11 @@
 # Extra dependencies for the local Hugging Face provider (STT_PROVIDER/TTS_PROVIDER=hf_indic).
-# Install AFTER requirements.txt, ideally in a fresh venv (NeMo and parler-tts pin different transformers versions).
-torch            # use the CUDA build for your driver: https://pytorch.org/get-started/locally/
+# Install AFTER requirements.txt:
+#   STT: ai4bharat/indic-conformer-600m-multilingual (onnxruntime)
+#   TTS: bodhan-ai/indic-speak (transformers>=5, snac, soundfile)
+torch
 huggingface_hub
-nemo_toolkit[asr]          # IndicConformer
-git+https://github.com/huggingface/parler-tts.git   # Indic Parler-TTS
-soxr                       # high-quality resampler used by audio/resample.py (44.1 kHz TTS -> 8 kHz)
+transformers>=5
+snac
+soundfile
+onnxruntime
+soxr                       # high-quality resampler used by audio/resample.py (24 kHz TTS / 8 kHz STT)

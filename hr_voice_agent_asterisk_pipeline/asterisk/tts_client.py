@@ -14,6 +14,7 @@ import asyncio
 import base64
 import io
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -21,8 +22,11 @@ import wave
 from typing import Optional, AsyncGenerator
 
 import aiohttp
+import numpy as np
 
 from asterisk.audiosocket import AudioSocketWriterQueue
+from asterisk import hf_engines
+from audio.resample import resample_pcm
 
 logger = logging.getLogger("asterisk.tts")
 
@@ -150,13 +154,15 @@ class StreamingTTSClient:
     async def speak_text(self, text: str) -> None:
         """
         Synthesizes a complete text string and feeds audio frames to Asterisk.
-        Delegates to Multilingual (Sarvam AI) or Deepgram based on configured provider.
+        Delegates to local Hugging Face TTS (bodhan-ai/indic-speak), Sarvam AI, or Deepgram.
         """
         cleaned = clean_tts_text(text)
         if not cleaned:
             return
 
-        if self.provider in ("sarvam", "multi", "multilingual") and self.sarvam_api_key:
+        if hf_engines.is_hf_provider(self.provider):
+            await self._speak_hf(cleaned)
+        elif self.provider in ("sarvam", "multi", "multilingual") and self.sarvam_api_key:
             await self._speak_sarvam(cleaned)
         else:
             await self._speak_deepgram(cleaned)
@@ -232,6 +238,58 @@ class StreamingTTSClient:
                 break
             except Exception as e:
                 logger.error(f"❌ [Sarvam TTS Exception]: {e}")
+            finally:
+                self._current_task = None
+
+    async def _speak_hf(self, text: str) -> None:
+        """Synthesizes text locally with bodhan-ai/indic-speak into 8000 Hz 16-bit PCM."""
+        self._cancelled = False
+        lang = hf_engines.short_lang(self.sarvam_language_code)
+        speaker = os.getenv("HF_TTS_SPEAKER") or hf_engines.DEFAULT_SPEAKERS.get(lang, "Anitha")
+
+        for chunk in chunk_text_for_sarvam(text, max_chars=int(os.getenv("HF_TTS_MAX_CHARS", "300"))):
+            if self._cancelled:
+                break
+            try:
+                t0 = time.perf_counter()
+                logger.info(f"🔊 [HF TTS Synthesizing ({lang}/{speaker})]: '{chunk[:60]}'...")
+                self._current_task = asyncio.current_task()
+                loop = asyncio.get_running_loop()
+                async with hf_engines.tts_semaphore():
+                    if self._cancelled:  # barge-in while queued
+                        break
+                    audio, model_sr = await loop.run_in_executor(
+                        None, hf_engines.synthesize_blocking, chunk, speaker
+                    )
+                if self._cancelled:
+                    break
+
+                pcm16 = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                pcm_data = resample_pcm(pcm16, model_sr, self.sample_rate)
+
+                self.last_tts_duration_ms = (time.perf_counter() - t0) * 1000
+                logger.info(
+                    f"🔊 [HF TTS Synthesized in {self.last_tts_duration_ms:.1f}ms ({lang}/{speaker})]: {len(pcm_data)} bytes"
+                )
+                if self.on_first_audio_chunk is not None:
+                    try:
+                        self.on_first_audio_chunk()
+                    except Exception:
+                        pass
+
+                frame = int(self.sample_rate * 2 * 0.02)  # 20 ms
+                for i in range(0, len(pcm_data), frame):
+                    if self._cancelled:
+                        break
+                    self.audio_queue.enqueue_pcm(pcm_data[i : i + frame])
+                if not self._cancelled:
+                    self.audio_queue.flush()
+
+            except asyncio.CancelledError:
+                self._cancelled = True
+                break
+            except Exception as e:
+                logger.error(f"❌ [HF TTS Exception]: {e}", exc_info=True)
             finally:
                 self._current_task = None
 

@@ -87,6 +87,20 @@ class AsteriskServer:
         except Exception:
             logger.exception("Worker prewarm completed with warnings (continuing).")
 
+        # Load local Hugging Face STT/TTS models ONCE per process (never per call)
+        try:
+            from asterisk import hf_engines
+            from config import STT_PROVIDER, TTS_PROVIDER, MULTI_STT_LANGUAGE
+            use_stt = hf_engines.is_hf_provider(STT_PROVIDER)
+            use_tts = hf_engines.is_hf_provider(TTS_PROVIDER)
+            if use_stt or use_tts:
+                logger.info("⏳ Loading local Hugging Face STT/TTS models...")
+                await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: hf_engines.warmup(MULTI_STT_LANGUAGE or "ta", stt=use_stt, tts=use_tts)
+                )
+        except Exception:
+            logger.exception("HF model warm-up failed (calls will retry loading lazily).")
+
         # Start email approval daemon for manager leave workflows
         try:
             start_email_approval_daemon(poll_interval=15)

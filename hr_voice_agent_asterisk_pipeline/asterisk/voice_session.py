@@ -105,6 +105,8 @@ from asterisk.audiosocket import (
 )
 from asterisk.deepgram_stt import DeepgramStreamingSTT
 from asterisk.sarvam_stt import SarvamStreamingSTT
+from asterisk.hf_stt import HFIndicConformerSTT
+from asterisk.hf_engines import is_hf_provider
 from asterisk.tts_client import StreamingTTSClient
 from asterisk.context import (
     AsteriskJobContext,
@@ -321,7 +323,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
         # and English LLM responses back to regional language for TTS.
         multilingual_target = (
             (MULTI_TTS_LANGUAGE_CODE or SARVAM_LANGUAGE_CODE)
-            if TTS_PROVIDER in ("sarvam", "multi", "multilingual")
+            if (TTS_PROVIDER in ("sarvam", "multi", "multilingual") or is_hf_provider(TTS_PROVIDER))
             else (PRIMARY_LANGUAGE or "en")
         )
         self.translator = SarvamTranslator(
@@ -563,7 +565,8 @@ class AsteriskVoiceSession(BaseTelephonySession):
         stt_key = MULTI_STT_API_KEY or STT_API_KEY or DEEPGRAM_API_KEY or ""
         stt_lang = MULTI_STT_LANGUAGE or STT_LANGUAGE or DEEPGRAM_LANGUAGE or "ta-IN"
 
-        use_sarvam_stt = (
+        use_hf_stt = is_hf_provider(STT_PROVIDER)
+        use_sarvam_stt = (not use_hf_stt) and (
             STT_PROVIDER in ("sarvam", "multi", "multilingual")
             or stt_key.startswith("sk_")
         )
@@ -571,7 +574,16 @@ class AsteriskVoiceSession(BaseTelephonySession):
             "saaras:v3" if use_sarvam_stt else (STT_MODEL or "nova-3")
         )
 
-        if use_sarvam_stt:
+        if use_hf_stt:
+            logger.info(f"🎙️ [VoiceSession] Using local HFIndicConformerSTT (lang={stt_lang})")
+            self.stt = HFIndicConformerSTT(
+                sample_rate=self.sample_rate,
+                language=stt_lang,
+                on_speech_started=self._on_user_speech_started,
+                on_interim=self._on_user_interim_transcript,
+                on_speech_final=self._on_user_speech_final,
+            )
+        elif use_sarvam_stt:
             logger.info(f"🎙️ [VoiceSession] Using SarvamStreamingSTT (model={stt_model}, lang={stt_lang})")
             self.stt = SarvamStreamingSTT(
                 api_key=stt_key,
@@ -625,11 +637,16 @@ class AsteriskVoiceSession(BaseTelephonySession):
                 "Please say or enter your 4-digit employee ID to get started."
             )
 
-            is_multilingual_tts = TTS_PROVIDER in ("sarvam", "multi", "multilingual")
+            is_multilingual_tts = (
+                TTS_PROVIDER in ("sarvam", "multi", "multilingual")
+                or is_hf_provider(TTS_PROVIDER)
+            )
             if is_multilingual_tts and is_tamil:
                 greeting = (
-                    "வணக்கம்! ஈயாக்சிஸ் மனிதவள குரல் உதவியாளருக்கு நல்வரவு. "
-                    "தொடர உங்கள் நான்கு இலக்க பணியாளர் அடையாள எண்ணைக் கூறவும்."
+                    #"வணக்கம்! ஈயாக்சிஸ் மனிதவள குரல் உதவியாளருக்கு நல்வரவு. "
+                    #"தொடர உங்கள் நான்கு இலக்க பணியாளர் அடையாள எண்ணைக் கூறவும்."
+                    "வணக்கம்! Eoxys HR குரல் உதவியாளருக்கு உங்களை வரவேற்கிறோம். "
+                    "தொடங்குவதற்கு, உங்கள் 4 இலக்க பணியாளர் அடையாள எண்ணைக் கூறவும்."
                 )
             elif is_multilingual_tts and is_kannada:
                 greeting = (

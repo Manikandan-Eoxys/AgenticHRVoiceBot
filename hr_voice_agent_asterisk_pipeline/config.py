@@ -105,6 +105,11 @@ class Config:
     SARVAM_SPEAKER   = MULTI_TTS_SPEAKER
     SARVAM_MODEL     = MULTI_TTS_MODEL
     SARVAM_LANGUAGE_CODE = MULTI_TTS_LANGUAGE_CODE
+    # Local Hugging Face provider (STT_PROVIDER / TTS_PROVIDER = hf_indic):
+    #   AI4Bharat indic-conformer-600m-multilingual (ONNX) for STT, bodhan-ai/indic-speak for TTS.
+    #   Optional knobs read in asterisk/hf_engines.py:
+    #   HF_TOKEN, HF_DEVICE, HF_STT_MODEL, HF_STT_DECODER, HF_STT_ENDPOINT_MS, HF_STT_MAX_UTTERANCE_S,
+    #   HF_TTS_MODEL, HF_TTS_SNAC_MODEL, HF_TTS_SPEAKER, HF_TTS_STYLE, HF_MAX_CONCURRENT_STT, HF_MAX_CONCURRENT_TTS
     TRANSLATION_ENABLED  = os.getenv("TRANSLATION_ENABLED", "true").strip().lower() in ("true", "1", "yes")
     PRIMARY_LANGUAGE     = os.getenv("PRIMARY_LANGUAGE") or (MULTI_STT_LANGUAGE[:2] if MULTI_STT_LANGUAGE else "ta")
  

@@ -1,25 +1,29 @@
 """
 hr_voice_agent/asterisk/hf_engines.py
 
-Process-wide Hugging Face model holders (AI4Bharat Indic STT + Indic Parler-TTS)
-================================================================================
-These models are large, so they are loaded ONCE per process (not once per call)
-and shared by every VoiceSession. Models are pulled straight from the Hugging Face
-Hub with ``from_pretrained`` and cached in ~/.cache/huggingface - no manual download.
+Process-wide Hugging Face / Local Model Holders
+===============================================
+- STT: AI4Bharat IndicConformer 600M Multilingual (ONNX) — ``ai4bharat/indic-conformer-600m-multilingual``
+- TTS: Bodhan AI Indic-Speak (3B Orpheus + SNAC + Vocos @ 24 kHz) — ``bodhan-ai/indic-speak``
 
-Inference is serialized through a small semaphore so 30 simultaneous calls do not
-all hit the GPU at once (tune with HF_MAX_CONCURRENT_STT / HF_MAX_CONCURRENT_TTS).
+Models are loaded ONCE per process (never per call) and shared across every VoiceSession.
+When ``HF_STT_MODEL`` / ``HF_TTS_MODEL`` (or the default ``<repo>/models/indic-conformer-600m-multilingual``
+and ``<repo>/models/indic-speak`` directories) point to local folders, loading is 100% offline
+with zero Hugging Face Hub network requests.
 
-Heavy imports (torch / nemo / parler_tts) happen lazily inside the loaders so that
-importing this module is free when the provider is not "hf_indic".
+Inference is serialized through async semaphores (``HF_MAX_CONCURRENT_STT`` / ``HF_MAX_CONCURRENT_TTS``).
+Heavy imports (torch / transformers / snac / onnxruntime) happen lazily inside loaders so importing
+this module is free when ``STT_PROVIDER`` and ``TTS_PROVIDER`` are not ``hf_indic``.
 """
 from __future__ import annotations
 
 import asyncio
-import glob
+import importlib.util
 import logging
 import os
+import sys
 import threading
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -28,32 +32,30 @@ logger = logging.getLogger("asterisk.hf_engines")
 
 HF_PROVIDER_NAMES = ("hf", "hf_indic", "huggingface")
 
-# IndicConformer: one hybrid CTC/RNNT checkpoint per language.
-STT_MODEL_TEMPLATE = "ai4bharat/indicconformer_stt_{lang}_hybrid_ctc_rnnt_large"
-TTS_MODEL_ID = "ai4bharat/indic-parler-tts"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+LOCAL_STT_DEFAULT_DIR = REPO_ROOT / "models" / "indic-conformer-600m-multilingual"
+LOCAL_TTS_DEFAULT_DIR = REPO_ROOT / "models" / "indic-speak"
+LOCAL_SNAC_DEFAULT_DIR = REPO_ROOT / "models" / "snac_24khz"
 
-# STT backends:
-#   "multilingual" (default) - ai4bharat/indic-conformer-600m-multilingual via transformers
-#                              (trust_remote_code + onnxruntime). One model for all 22 languages,
-#                              works with stock pip packages, NO NeMo fork needed.
-#   "nemo"                   - per-language ai4bharat/indicconformer_stt_<lang>_hybrid_ctc_rnnt_large.
-#                              These checkpoints only load with AI4Bharat's NeMo fork
-#                              (github.com/AI4Bharat/NeMo, branch nemo-v2); stock nemo_toolkit fails
-#                              with "KeyError: 'dir'".
-STT_BACKEND_DEFAULT = "multilingual"
 STT_MULTILINGUAL_MODEL_ID = "ai4bharat/indic-conformer-600m-multilingual"
+TTS_MODEL_ID = "bodhan-ai/indic-speak"
+SNAC_MODEL_ID = "hubertsiuzdak/snac_24khz"
 
-# Default Indic Parler-TTS speakers per language (check the model card for the full list).
+# Default bodhan-ai/indic-speak voices per language (from voices.md).
 DEFAULT_SPEAKERS = {
-    "ta": "Jaya",
-    "kn": "Anu",
-    "ml": "Anjali",
-    "hi": "Rohit",
-    "te": "Lalitha",
-    "mr": "Sanjay",
-    "bn": "Aditi",
-    "gu": "Neha",
-    "en": "Mary",
+    "ta": "Anitha",   # Female (Arun = Male)
+    "kn": "Deepika",  # Female (Adarsh = Male)
+    "ml": "Lakshmi",  # Female (Kiran = Male)
+    "hi": "Kavya",    # Female (Amit = Male)
+    "te": "Sravani",  # Female (Vamsi = Male)
+    "mr": "Anagha",   # Female (Chinmay = Male)
+    "bn": "Ishita",   # Female (Sourav = Male)
+    "gu": "Dhara",    # Female (Parth = Male)
+    "or": "Itishree",
+    "pa": "Kaur",
+    "as": "Prastuti",
+    "ur": "Saba",
+    "en": "Anitha",
 }
 
 
@@ -81,7 +83,7 @@ DEVICE = None  # resolved lazily so torch isn't imported at module import time
 
 _lock = threading.Lock()
 _stt_models: Dict[str, Any] = {}
-_tts_bundle: Optional[Tuple[Any, Any, Any]] = None
+_tts_engine: Optional[Any] = None
 
 # asyncio semaphores must be created inside a running loop -> lazy
 _stt_sem: Optional[asyncio.Semaphore] = None
@@ -109,81 +111,84 @@ def tts_semaphore() -> asyncio.Semaphore:
     return _tts_sem
 
 
+def _resolve_stt_target() -> str:
+    configured = os.getenv("HF_STT_MODEL", "").strip()
+    if configured:
+        return configured
+    if LOCAL_STT_DEFAULT_DIR.is_dir():
+        return str(LOCAL_STT_DEFAULT_DIR)
+    return STT_MULTILINGUAL_MODEL_ID
+
+
+def _resolve_tts_target() -> str:
+    configured = os.getenv("HF_TTS_MODEL", "").strip()
+    if configured:
+        return configured
+    if LOCAL_TTS_DEFAULT_DIR.is_dir():
+        return str(LOCAL_TTS_DEFAULT_DIR)
+    return TTS_MODEL_ID
+
+
+def _resolve_snac_target() -> str:
+    configured = os.getenv("HF_TTS_SNAC_MODEL", "").strip()
+    if configured:
+        return configured
+    if LOCAL_SNAC_DEFAULT_DIR.is_dir():
+        return str(LOCAL_SNAC_DEFAULT_DIR)
+    return SNAC_MODEL_ID
+
+
+def _load_module_from_file(module_name: str, file_path: Path):
+    spec = importlib.util.spec_from_file_location(module_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load module spec from {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 # --------------------------------------------------------------------- STT
 def stt_backend() -> str:
-    return os.getenv("HF_STT_BACKEND", STT_BACKEND_DEFAULT).strip().lower()
+    return os.getenv("HF_STT_BACKEND", "multilingual").strip().lower()
 
 
-def _load_nemo_model(model_id: str):
-    """
-    Restore the .nemo checkpoint from a Hub repo (backend "nemo").
-
-    NeMo's own from_pretrained("<repo>") only works when the repo holds "<repo-name>.nemo";
-    AI4Bharat names the file differently, so we locate the .nemo file ourselves.
-    NOTE: these checkpoints need AI4Bharat's NeMo fork - with stock nemo_toolkit the
-    restore fails with "KeyError: 'dir'". The real error is always re-raised (never masked).
-    """
-    import torch
-    import nemo.collections.asr as nemo_asr  # heavy import
-    from huggingface_hub import snapshot_download
-
-    local_dir = snapshot_download(repo_id=model_id, token=os.getenv("HF_TOKEN") or None)
-    nemo_files = sorted(glob.glob(os.path.join(local_dir, "**", "*.nemo"), recursive=True))
-    if not nemo_files:
-        raise FileNotFoundError(f"No .nemo file found in {local_dir}")
-    logger.info(f"[HF STT] Restoring {os.path.basename(nemo_files[0])}")
-    try:
-        return nemo_asr.models.ASRModel.restore_from(
-            restore_path=nemo_files[0], map_location=torch.device(get_device())
-        )
-    except Exception as e:
-        raise RuntimeError(
-            f"Could not load {model_id} with the installed NeMo ({e}). These per-language checkpoints "
-            "need AI4Bharat's NeMo fork (github.com/AI4Bharat/NeMo, branch nemo-v2). "
-            "Use HF_STT_BACKEND=multilingual instead (no fork needed)."
-        ) from e
-
-
-def get_stt_model(lang: str):
-    """Load (once) and return the STT model. Backend 'multilingual' shares ONE model for all languages."""
-    backend = stt_backend()
-    key = "multi" if backend == "multilingual" else short_lang(lang)
+def get_stt_model(lang: str = "ta"):
+    """Load (once) and return ai4bharat/indic-conformer-600m-multilingual ONNX model."""
+    key = "multi"
     with _lock:
         if key in _stt_models:
             return _stt_models[key]
 
         device = get_device()
-        decoder = os.getenv("HF_STT_DECODER", "ctc").strip().lower()  # "ctc" (fast) | "rnnt" (more accurate)
+        decoder = os.getenv("HF_STT_DECODER", "ctc").strip().lower()
+        target = _resolve_stt_target()
+        local_onnx_py = Path(target) / "model_onnx.py"
 
-        if backend == "multilingual":
+        if os.path.isdir(target) and local_onnx_py.is_file():
+            # Bypass model_onnx.from_pretrained() which calls snapshot_download() even offline
+            logger.info(f"⏳ [HF STT] Loading local IndicConformer ONNX from {target} on {device} ...")
+            mod = _load_module_from_file("indic_conformer_local_onnx", local_onnx_py)
+            cfg = mod.IndicASRConfig(ts_folder=target)
+            model = mod.IndicASRModel(cfg)
+        else:
             from transformers import AutoModel
 
-            model_id = os.getenv("HF_STT_MODEL") or STT_MULTILINGUAL_MODEL_ID
-            logger.info(f"⏳ [HF STT] Loading {model_id} on {device} (multilingual, remote code) ...")
-            model = AutoModel.from_pretrained(model_id, trust_remote_code=True)
-            try:
-                model = model.to(device)
-            except Exception:
-                pass  # ONNX-backed wrapper may not implement .to()
-            try:
-                model.eval()
-            except Exception:
-                pass
-        else:
-            model_id = os.getenv("HF_STT_MODEL") or STT_MODEL_TEMPLATE.format(lang=short_lang(lang))
-            logger.info(f"⏳ [HF STT] Loading {model_id} on {device} (NeMo) ...")
-            model = _load_nemo_model(model_id).to(device).eval()
-            try:
-                model.cur_decoder = decoder
-            except Exception:
-                pass
-            try:
-                model.change_decoding_strategy(decoder_type=decoder)
-            except Exception as e:
-                logger.debug(f"[HF STT] change_decoding_strategy skipped: {e}")
+            token = os.getenv("HF_TOKEN") or None
+            logger.info(f"⏳ [HF STT] Loading {target} on {device} (Hugging Face) ...")
+            model = AutoModel.from_pretrained(target, trust_remote_code=True, token=token)
+
+        try:
+            model = model.to(device)
+        except Exception:
+            pass  # ONNX wrapper runs via onnxruntime InferenceSession
+        try:
+            model.eval()
+        except Exception:
+            pass
 
         _stt_models[key] = model
-        logger.info(f"✅ [HF STT] {model_id} ready (backend={backend}, decoder={decoder}).")
+        logger.info(f"✅ [HF STT] {target} ready (decoder={decoder}).")
         return model
 
 
@@ -200,92 +205,90 @@ def _read_wav_16k(path: str):
 
 def transcribe_wav_file(path: str, lang: str) -> str:
     """Blocking transcription of a 16 kHz mono wav file. Run in an executor."""
-    model = get_stt_model(lang)
-
-    if stt_backend() == "multilingual":
-        import torch
-
-        decoder = os.getenv("HF_STT_DECODER", "ctc").strip().lower()
-        wav = _read_wav_16k(path)
-        with torch.inference_mode():
-            out = model(wav, short_lang(lang), decoder)
-        if isinstance(out, (list, tuple)):
-            out = out[0] if out else ""
-        return str(out or "").strip()
-
-    out = model.transcribe([path], batch_size=1)
-    # NeMo versions differ: list[str] | list[Hypothesis] | (best, all) tuple
-    if isinstance(out, tuple):
-        out = out[0]
-    first = out[0] if out else ""
-    if isinstance(first, (list, tuple)):
-        first = first[0] if first else ""
-    return (getattr(first, "text", first) or "").strip()
-
-
-# --------------------------------------------------------------------- TTS
-def get_tts_bundle():
-    """Load (once) Indic Parler-TTS. Returns (model, prompt_tokenizer, description_tokenizer)."""
-    global _tts_bundle
-    with _lock:
-        if _tts_bundle is not None:
-            return _tts_bundle
-
-        import torch
-        from parler_tts import ParlerTTSForConditionalGeneration
-        from transformers import AutoTokenizer
-
-        device = get_device()
-        dtype_name = os.getenv("HF_TTS_DTYPE", "auto").strip().lower()
-        if dtype_name == "auto":
-            dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
-        else:
-            dtype = {"fp32": torch.float32, "float32": torch.float32,
-                     "fp16": torch.float16, "float16": torch.float16,
-                     "bf16": torch.bfloat16, "bfloat16": torch.bfloat16}.get(dtype_name, torch.float32)
-
-        model_id = os.getenv("HF_TTS_MODEL", TTS_MODEL_ID)
-        logger.info(f"⏳ [HF TTS] Loading {model_id} on {device} ({dtype}) ...")
-        model = ParlerTTSForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype).to(device)
-        model.eval()
-        # Indic Parler-TTS uses TWO tokenizers: one for the prompt, one for the description.
-        prompt_tok = AutoTokenizer.from_pretrained(model_id)
-        desc_tok = AutoTokenizer.from_pretrained(model.config.text_encoder._name_or_path)
-
-        _tts_bundle = (model, prompt_tok, desc_tok)
-        logger.info(f"✅ [HF TTS] {model_id} ready (sampling_rate={model.config.sampling_rate}).")
-        return _tts_bundle
-
-
-def build_description(speaker: str, pace: str = "moderate") -> str:
-    return (
-        f"{speaker}'s voice is clear and natural with a {pace} speed and pitch, "
-        f"slightly expressive. The recording is of very high quality, very close up, "
-        f"with almost no background noise."
-    )
-
-
-def synthesize_blocking(text: str, speaker: str, pace: str = "moderate") -> Tuple[np.ndarray, int]:
-    """Blocking synthesis. Returns (float32 mono audio, model sampling rate). Run in an executor."""
     import torch
 
-    model, prompt_tok, desc_tok = get_tts_bundle()
-    device = get_device()
-    desc = desc_tok(build_description(speaker, pace), return_tensors="pt").to(device)
-    prompt = prompt_tok(text, return_tensors="pt").to(device)
-
-    # Fixed seed -> the same speaker sounds the same from sentence to sentence.
-    seed = int(os.getenv("HF_TTS_SEED", "0"))
-    torch.manual_seed(seed)
+    model = get_stt_model(lang)
+    decoder = os.getenv("HF_STT_DECODER", "ctc").strip().lower()
+    wav = _read_wav_16k(path)
     with torch.inference_mode():
-        gen = model.generate(
-            input_ids=desc.input_ids,
-            attention_mask=desc.attention_mask,
-            prompt_input_ids=prompt.input_ids,
-            prompt_attention_mask=prompt.attention_mask,
-        )
-    audio = gen.float().cpu().numpy().squeeze()
-    return audio.astype(np.float32), int(model.config.sampling_rate)
+        out = model(wav, short_lang(lang), decoder)
+    if isinstance(out, (list, tuple)):
+        out = out[0] if out else ""
+    return str(out or "").strip()
+
+
+# --------------------------------------------------------------------- TTS (bodhan-ai/indic-speak)
+def get_tts_engine():
+    """Load (once) bodhan-ai/indic-speak TTS (Llama-3.2 3B + SNAC + Vocos @ 24 kHz)."""
+    global _tts_engine
+    with _lock:
+        if _tts_engine is not None:
+            return _tts_engine
+
+        target = _resolve_tts_target()
+        snac_target = _resolve_snac_target()
+        device = get_device()
+        token = os.getenv("HF_TOKEN") or None
+
+        model_dir = Path(target)
+        if not model_dir.is_dir():
+            from huggingface_hub import snapshot_download
+
+            logger.info(f"⏳ [HF TTS] Downloading {target} via Hugging Face Hub ...")
+            downloaded = snapshot_download(repo_id=target, token=token)
+            model_dir = Path(downloaded)
+
+        inference_py = model_dir / "inference.py"
+        if not inference_py.is_file():
+            raise FileNotFoundError(
+                f"Expected bodhan-ai/indic-speak inference.py in {model_dir}, but it was not found."
+            )
+
+        if str(model_dir) not in sys.path:
+            sys.path.insert(0, str(model_dir))
+
+        logger.info(f"⏳ [HF TTS] Loading bodhan-ai/indic-speak from {model_dir} on {device} ...")
+        mod = _load_module_from_file("bodhan_indic_speak_inference", inference_py)
+        mod.SNAC_REPO = snac_target
+        tts = mod.TTS(model=str(model_dir), device=device)
+
+        _tts_engine = tts
+        logger.info(f"✅ [HF TTS] bodhan-ai/indic-speak ready (sample_rate={tts.sample_rate}).")
+        return _tts_engine
+
+
+# Alias kept for compatibility with callers/tests referencing the older helper name
+def get_tts_bundle():
+    return get_tts_engine()
+
+
+def synthesize_blocking(
+    text: str,
+    speaker: str = "Anitha",
+    pace: str = "moderate",  # accepted for interface parity with callers/tests
+    style: Optional[str] = None,
+) -> Tuple[np.ndarray, int]:
+    """Blocking synthesis. Returns (float32 mono audio, 24000 Hz sample rate). Run in an executor."""
+    tts = get_tts_engine()
+    resolved_style = os.getenv("HF_TTS_STYLE", "").strip() if style is None else style.strip()
+    temperature = float(os.getenv("HF_TTS_TEMPERATURE", "0.6"))
+    top_p = float(os.getenv("HF_TTS_TOP_P", "0.9"))
+    top_k = int(os.getenv("HF_TTS_TOP_K", "50"))
+    max_new_tokens = int(os.getenv("HF_TTS_MAX_NEW_TOKENS", "2520"))
+    seed_raw = os.getenv("HF_TTS_SEED", "1234").strip()
+    seed = int(seed_raw) if seed_raw else None
+
+    audio = tts(
+        text,
+        speaker=speaker,
+        style=resolved_style,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        max_new_tokens=max_new_tokens,
+        seed=seed,
+    )
+    return np.asarray(audio, dtype=np.float32), int(getattr(tts, "sample_rate", 24000))
 
 
 # ------------------------------------------------------------------ warmup
@@ -294,9 +297,9 @@ def warmup(lang: str = "ta", stt: bool = True, tts: bool = True) -> None:
     if stt:
         get_stt_model(lang)
     if tts:
-        get_tts_bundle()
-        try:  # one tiny generation warms CUDA kernels
-            synthesize_blocking("ok", DEFAULT_SPEAKERS.get(short_lang(lang), "Jaya"))
+        get_tts_engine()
+        try:
+            speaker = os.getenv("HF_TTS_SPEAKER") or DEFAULT_SPEAKERS.get(short_lang(lang), "Anitha")
+            synthesize_blocking("வணக்கம்", speaker=speaker)
         except Exception as e:
             logger.warning(f"[HF TTS] warm-up synthesis skipped: {e}")
-

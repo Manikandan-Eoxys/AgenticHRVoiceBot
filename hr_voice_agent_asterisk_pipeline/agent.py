@@ -74,6 +74,7 @@ from config import (
     OPENROUTER_MODEL,
 )
 from controllers.agentVoiceController import prewarm_worker_resources
+from asterisk.hf_engines import is_hf_provider
 from controllers.global_monitor_fsm import start_global_monitor, global_monitor_running
 from database.db import run_startup_check
 from goals.email_approval import start_email_approval_daemon
@@ -92,10 +93,12 @@ def validate_config() -> bool:
         missing.append("ARI_USER")
     if not ARI_PASSWORD:
         missing.append("ARI_PASSWORD")
-    if not (MULTI_STT_API_KEY or STT_API_KEY or DEEPGRAM_API_KEY):
+    if not is_hf_provider(STT_PROVIDER) and not (MULTI_STT_API_KEY or STT_API_KEY or DEEPGRAM_API_KEY):
         missing.append("MULTI_STT_API_KEY (or STT_API_KEY / DEEPGRAM_API_KEY)")
 
-    if TTS_PROVIDER in ("sarvam", "multi", "multilingual"):
+    if is_hf_provider(TTS_PROVIDER):
+        pass  # local Hugging Face bodhan-ai/indic-speak: no Sarvam/Deepgram API key required
+    elif TTS_PROVIDER in ("sarvam", "multi", "multilingual"):
         if not (MULTI_TTS_API_KEY or SARVAM_API_KEY):
             missing.append("MULTI_TTS_API_KEY (or SARVAM_API_KEY)")
     else:
@@ -117,13 +120,28 @@ def validate_config() -> bool:
     elif LLM_PROVIDER == "local":
         llm_info = f"local ollama ({OLLAMA_MODEL})"
 
-    speaker_info = f" | Speaker={MULTI_TTS_SPEAKER} | Pace={MULTI_TTS_PACE}" if TTS_PROVIDER in ("sarvam", "multi", "multilingual") else ""
+    stt_model_info = (
+        os.getenv("HF_STT_MODEL") or "ai4bharat/indic-conformer-600m-multilingual"
+        if is_hf_provider(STT_PROVIDER)
+        else STT_MODEL
+    )
+    tts_model_info = (
+        os.getenv("HF_TTS_MODEL") or "bodhan-ai/indic-speak"
+        if is_hf_provider(TTS_PROVIDER)
+        else TTS_MODEL
+    )
+    if is_hf_provider(TTS_PROVIDER):
+        speaker_info = f" | Speaker={os.getenv('HF_TTS_SPEAKER', 'Anitha')}"
+    elif TTS_PROVIDER in ("sarvam", "multi", "multilingual"):
+        speaker_info = f" | Speaker={MULTI_TTS_SPEAKER} | Pace={MULTI_TTS_PACE}"
+    else:
+        speaker_info = ""
     logger.info("⚙️ Telephony Configuration Validated:")
     logger.info(f"   • ARI URL:        {ARI_URL} (App: {ARI_APP_NAME})")
     logger.info(f"   • AudioSocket:    {AST_BRIDGE_HOST}:{AST_BRIDGE_PORT} (Advertised: {AST_BRIDGE_ADVERTISE_HOST})")
     logger.info(f"   • Audio Format:   8000 Hz Linear 16-bit PCM (slin)")
-    logger.info(f"   • STT Engine:     Provider={STT_PROVIDER} | Model={STT_MODEL} ({STT_LANGUAGE})")
-    logger.info(f"   • TTS Engine:     Provider={TTS_PROVIDER} | Model={TTS_MODEL}{speaker_info}")
+    logger.info(f"   • STT Engine:     Provider={STT_PROVIDER} | Model={stt_model_info} ({STT_LANGUAGE})")
+    logger.info(f"   • TTS Engine:     Provider={TTS_PROVIDER} | Model={tts_model_info}{speaker_info}")
     if TRANSLATION_ENABLED:
         logger.info(f"   • Translation:    Sarvam {TRANSLATOR_MODEL} ({PRIMARY_LANGUAGE} <-> en-IN | Mode={TRANSLATION_MODE} | Numerals={TRANSLATION_NUMERALS_FORMAT})")
     logger.info(f"   • LLM:            {llm_info} with local Ollama ({OLLAMA_MODEL}) as outage fallback - LLM_PROVIDER={LLM_PROVIDER}")
