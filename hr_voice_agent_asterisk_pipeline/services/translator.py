@@ -66,9 +66,8 @@ class SarvamTranslator:
         allow_env_fallback: Optional[bool] = None,
     ) -> None:
         import os
-        from models.llm_selector import is_headless_mode
 
-        use_env = (not is_headless_mode()) if allow_env_fallback is None else bool(allow_env_fallback)
+        use_env = bool(allow_env_fallback)
         if use_env:
             self.api_key = (
                 api_key

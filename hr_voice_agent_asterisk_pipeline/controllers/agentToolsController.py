@@ -30,26 +30,8 @@ from datasources import get_data_source_adapter
 from datasources.base import BaseDataSourceAdapter
 from datasources.sql_table_source import SqlTableSource
 from datasources.rest_api_source import RestApiSource
-from goals import (
-    GoalService,
-    ALL_GOAL_CLASSES,
-    INBOUND_GOALS,
-    OUTBOUND_LEAVE_VERIFICATION_GOALS,
-    OUTBOUND_REMINDER_GOALS,
-    IdentityVerificationService,
-    LeaveBalanceService,
-    LeaveApplicationService,
-    LeaveStatusService,
-    AttendanceService,
-    WorkFromHomeService,
-    PayrollService,
-    HRPolicyService,
-    CalendarService,
-    RemindersService,
-    EmployeeBenefitsService,
-    LeaveVerificationOutboundService,
-    CoordinatorTransferService,
-)
+
+GoalService = Any  # Legacy GoalService protocol placeholder; dynamic tools come from runtime/call_hydrator.py
 
 logger = logging.getLogger("controllers.agent_tools")
 
@@ -94,7 +76,7 @@ class AgentToolsController:
         self.collector: Any = collector
         self.call_metadata: dict = call_metadata or {}
         self.goal_classes: list[Type[GoalService]] = (
-            ALL_GOAL_CLASSES if goal_classes is None else goal_classes
+            [] if goal_classes is None else goal_classes
         )
 
         # 1. Domain Goal Services (Business Logic)
@@ -121,10 +103,6 @@ class AgentToolsController:
         call_metadata: Optional[dict] = None,
     ) -> GoalService:
         """Instantiate a GoalService with call runtime context."""
-        if goal_cls is IdentityVerificationService:
-            return goal_cls(collector=collector)
-        if goal_cls is CoordinatorTransferService:
-            return goal_cls(job_ctx=job_ctx)
         return goal_cls()
 
     def _init_goals(
@@ -160,17 +138,11 @@ class AgentToolsController:
         Configures the Tools Controller for an active call session,
         re-binding GoalServices and call-specific context (e.g. DTMF collector).
         """
-        mapping = {
-            "inbound": INBOUND_GOALS,
-            "leave_verification": OUTBOUND_LEAVE_VERIFICATION_GOALS,
-            "scheduled_reminder": OUTBOUND_REMINDER_GOALS,
-            "policy_acknowledgement": OUTBOUND_REMINDER_GOALS,
-        }
         self.call_type = call_type or "inbound"
         self.job_ctx = job_ctx
         self.collector = collector
         self.call_metadata = call_metadata or {}
-        self.goal_classes = mapping.get(self.call_type, INBOUND_GOALS)
+        self.goal_classes = []
 
         self._init_goals(
             goal_classes=self.goal_classes,
@@ -209,71 +181,6 @@ class AgentToolsController:
     def get_goal(self, goal_id: str) -> Optional[GoalService]:
         """Alias for get_service."""
         return self.get_service(goal_id)
-
-    @property
-    def identity_service(self) -> Optional[IdentityVerificationService]:
-        svc = self._services.get("g01_identity")
-        return svc if isinstance(svc, IdentityVerificationService) else None
-
-    @property
-    def leave_balance_service(self) -> Optional[LeaveBalanceService]:
-        svc = self._services.get("g02_leave_balance")
-        return svc if isinstance(svc, LeaveBalanceService) else None
-
-    @property
-    def leave_application_service(self) -> Optional[LeaveApplicationService]:
-        svc = self._services.get("g03_leave_application")
-        return svc if isinstance(svc, LeaveApplicationService) else None
-
-    @property
-    def leave_status_service(self) -> Optional[LeaveStatusService]:
-        svc = self._services.get("g04_leave_status")
-        return svc if isinstance(svc, LeaveStatusService) else None
-
-    @property
-    def attendance_service(self) -> Optional[AttendanceService]:
-        svc = self._services.get("g05_attendance")
-        return svc if isinstance(svc, AttendanceService) else None
-
-    @property
-    def wfh_service(self) -> Optional[WorkFromHomeService]:
-        svc = self._services.get("g06_wfh")
-        return svc if isinstance(svc, WorkFromHomeService) else None
-
-    @property
-    def payroll_service(self) -> Optional[PayrollService]:
-        svc = self._services.get("g07_payroll")
-        return svc if isinstance(svc, PayrollService) else None
-
-    @property
-    def hr_policy_service(self) -> Optional[HRPolicyService]:
-        svc = self._services.get("g08_hr_policy")
-        return svc if isinstance(svc, HRPolicyService) else None
-
-    @property
-    def calendar_service(self) -> Optional[CalendarService]:
-        svc = self._services.get("g09_calendar")
-        return svc if isinstance(svc, CalendarService) else None
-
-    @property
-    def reminders_service(self) -> Optional[RemindersService]:
-        svc = self._services.get("g10_reminders")
-        return svc if isinstance(svc, RemindersService) else None
-
-    @property
-    def insurance_service(self) -> Optional[EmployeeBenefitsService]:
-        svc = self._services.get("g11_benefits")
-        return svc if isinstance(svc, EmployeeBenefitsService) else None
-
-    @property
-    def coordinator_service(self) -> Optional[CoordinatorTransferService]:
-        svc = self._services.get("g13_coordinator")
-        return svc if isinstance(svc, CoordinatorTransferService) else None
-
-    @property
-    def outbound_verification_service(self) -> Optional[LeaveVerificationOutboundService]:
-        svc = self._services.get("g12_leave_verification_outbound")
-        return svc if isinstance(svc, LeaveVerificationOutboundService) else None
 
     # ── Goal Enablement & Introspection ───────────────────────────────────
     def disable_goal(self, goal_id: str) -> None:

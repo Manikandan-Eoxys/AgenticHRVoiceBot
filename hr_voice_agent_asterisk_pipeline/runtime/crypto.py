@@ -28,6 +28,7 @@ def _master_key() -> bytes:
     raw = (
         os.getenv("REPLICA_ENCRYPTION_KEY")
         or os.getenv("VOICE_AGENT_HMAC_SECRET")
+        or os.getenv("WEBHOOK_SIGNING_SECRET")
         or "voice-agent-hmac-shared-secret-2026"
     )
     return hashlib.sha256(raw.encode("utf-8")).digest()

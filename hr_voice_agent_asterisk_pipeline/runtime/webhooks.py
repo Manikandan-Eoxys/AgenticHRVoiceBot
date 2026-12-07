@@ -30,10 +30,18 @@ class WebhookDispatcher:
         self._stop_event = asyncio.Event()
 
     def _inbound_api_key(self) -> str:
-        return os.getenv("VOICE_AGENT_INBOUND_API_KEY", "voice-agent-webhook-key-2026").strip()
+        return (
+            os.getenv("VOICE_AGENT_INBOUND_API_KEY")
+            or os.getenv("SYNC_SERVICE_API_KEY")
+            or "voice-agent-webhook-key-2026"
+        ).strip()
 
     def _hmac_secret(self) -> str:
-        return os.getenv("VOICE_AGENT_HMAC_SECRET", "voice-agent-hmac-shared-secret-2026").strip()
+        return (
+            os.getenv("VOICE_AGENT_HMAC_SECRET")
+            or os.getenv("WEBHOOK_SIGNING_SECRET")
+            or "voice-agent-hmac-shared-secret-2026"
+        ).strip()
 
     def _resolve_url(self, callback_key: str, default_path: str) -> str:
         plat = self.store.get_platform_config() or {}

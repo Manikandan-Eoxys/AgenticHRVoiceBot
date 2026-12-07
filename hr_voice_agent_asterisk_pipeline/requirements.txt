@@ -15,6 +15,7 @@ websockets
 
 # Background sync scheduler (IFS Cloud + SQL Server periodic sync)
 apscheduler>=3.10.0
+pytest-asyncio
 
 # Microsoft SQL Server integration (optional — required for live SQL Server sync)
 # pyodbc
@@ -27,3 +28,4 @@ aiortc>=1.9.0
 av>=12.0.0
 cryptography>=42.0.0
 PyJWT>=2.8.0
+pytest-asyncio>=0.24.0

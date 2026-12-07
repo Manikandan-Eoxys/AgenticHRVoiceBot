@@ -151,7 +151,9 @@ async def test_sync_api_encryption_at_rest_and_vector_isolation(tmp_path: Path):
         raw, hdrs = _signed_headers({"available_minutes": 25.0, "auto_recharge_enabled": True}, idemp="cred-1")
         resp = await client.patch("/v1/sync/organizations/eoxys/credits", data=raw, headers=hdrs)
         assert resp.status == 200
-        assert store.get_organization("eoxys")["credits"]["available_minutes"] == 25.0
+        eoxys_org = store.get_organization("eoxys")
+        assert eoxys_org is not None
+        assert eoxys_org["credits"]["available_minutes"] == 25.0
 
         # 6. Index documents & test namespace isolation
         doc_a = {
@@ -327,6 +329,7 @@ async def test_dynamic_hydration_llm_tools_and_call_completed_webhook(tmp_path: 
     })
 
     org = store.get_organization("acme")
+    assert org is not None
     assert evaluate_call_gate(org, "+919000011111")[0] is False
     assert evaluate_call_gate(org, "+919876543210")[0] is True
 
@@ -360,8 +363,10 @@ async def test_dynamic_hydration_llm_tools_and_call_completed_webhook(tmp_path: 
             "external_call_id": "web_test_1",
             "timing": {"duration_seconds": 90, "billable_minutes": 1.5},
         })
-        assert ok is True and body["remaining_minutes"] == 8.5
-        assert store.get_organization("acme")["credits"]["available_minutes"] == 8.5
+        assert ok is True and body is not None and body["remaining_minutes"] == 8.5
+        acme_org = store.get_organization("acme")
+        assert acme_org is not None
+        assert acme_org["credits"]["available_minutes"] == 8.5
 
     store.close()
     vstore.close()
@@ -372,7 +377,6 @@ def test_headless_mode_ignores_env_api_keys_and_prefers_synced_ui_config(tmp_pat
     from runtime.call_hydrator import resolve_voice_settings
     from services.translator import SarvamTranslator
 
-    monkeypatch.setenv("HEADLESS_MODE", "1")
     monkeypatch.setenv("LLM_PROVIDER", "groq")
     monkeypatch.setenv("GROQ_API_KEY", "env-stale-groq-key-9999")
     monkeypatch.setenv("GEMINI_API_KEY", "env-stale-gemini-key-9999")

@@ -66,13 +66,6 @@ from config import (
     RAG_FILLER_MODE,
     ARI_URL,
 )
-from prompts import (
-    INBOUND_INSTRUCTIONS,
-    INBOUND_INSTRUCTIONS_LOCAL,
-    OUTBOUND_LEAVE_VERIFICATION_INSTRUCTIONS,
-    OUTBOUND_REMINDER_INSTRUCTIONS,
-)
-COORDINATOR_PHONE_NUMBER = os.environ.get("COORDINATOR_PHONE_NUMBER", "+918925355704")
 from controllers.agentVoiceController import AsteriskVoiceController, ControllerState
 from controllers.global_monitor_fsm import report_agent_event
 from models.ollama_llm import OllamaLLM, FallbackLLM
@@ -97,7 +90,7 @@ from audio.audiosocket import (
 )
 from pipeline.stt_client import StreamingSTTClient
 from pipeline.sarvam_stt import SarvamStreamingSTT
-from models.llm_selector import build_llm, build_llm_from_config, get_llm_choice, is_headless_mode
+from models.llm_selector import build_llm, build_llm_from_config, get_llm_choice
 from pipeline.tts_client import StreamingTTSClient
 from services.translator import SarvamTranslator
 from session.context import (
@@ -300,7 +293,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
         self.call_session = CallSession(room_name=self.room_name, call_type=self.call_type)
 
         # Hydrate per-tenant runtime if tenant_key is present in call_metadata;
-        # otherwise in HEADLESS_MODE, still hydrate platform voice/LLM from ReplicaStore (no .env keys).
+        # otherwise hydrate platform voice/LLM from ReplicaStore (no .env keys).
         self._runtime = None
         self._headless_voice: Optional[Dict[str, Any]] = None
         self._headless_llm: Any = None
@@ -326,7 +319,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
                 session_ref=self,
                 max_duration_override=self.call_metadata.get("max_call_duration_seconds"),
             )
-        elif is_headless_mode():
+        else:
             from runtime.call_hydrator import resolve_voice_settings
             from runtime.replica_store import get_replica_store
 
@@ -624,33 +617,17 @@ class AsteriskVoiceSession(BaseTelephonySession):
             pass
 
     def _build_system_prompt(self, today_str: str) -> str:
-        """Inbound prompt for inbound/assistant calls; the matching outbound prompt for employee outbound calls."""
-        m = self.call_metadata
-        name = m.get("employee_name") or "the employee"
-        emp_id = m.get("employee_id") or ""
-        if self.call_type == "leave_verification":
-            return OUTBOUND_LEAVE_VERIFICATION_INSTRUCTIONS.format(
-                employee_name=name, employee_id=emp_id, today_str=today_str)
-        if self.call_type in ("scheduled_reminder", "policy_acknowledgement"):
-            return OUTBOUND_REMINDER_INSTRUCTIONS.format(
-                employee_name=name, employee_id=emp_id, today_str=today_str,
-                reminder_prompt=m.get("reminder_prompt") or "A general reminder from HR.")
-        llm = getattr(self, "llm", None)
-        is_local_only = getattr(llm, "provider", "") == "ollama" or isinstance(llm, OllamaLLM)
-        if is_local_only:
-            return INBOUND_INSTRUCTIONS_LOCAL.format(today_str=today_str)
-        return INBOUND_INSTRUCTIONS.format(today_str=today_str)
+        """Generic domain-agnostic fallback prompt when no tenant runtime is hydrated."""
+        return (
+            f"You are a helpful AI voice support assistant. Today is {today_str}.\n"
+            "Speak in short, natural spoken sentences (1-3 sentences).\n"
+            "Never use markdown formatting, bullet points, asterisks, or emojis.\n"
+            "Only call end_call when the caller explicitly says goodbye."
+        )
 
     def _opening_line(self) -> str:
-        """First thing the agent says: a welcome for inbound calls, an introduction for outbound calls."""
-        name = self.call_metadata.get("employee_name") or "the employee"
-        if self.call_type == "leave_verification":
-            return f"Hello, is this {name}? I'm calling from HR regarding your leave request."
-        if self.call_type in ("scheduled_reminder", "policy_acknowledgement"):
-            return f"Hello, is this {name}? I'm calling from HR with a scheduled notification."
-        if self.call_type == "assistant":
-            return "Hello! This is the Eoxys HR voice assistant calling. How can I help you today?"
-        return "Hello! Welcome to Eoxys HR voice assistant. Please say or enter your employee ID to get started."
+        """Generic domain-agnostic greeting when no tenant runtime is hydrated."""
+        return "Hello! How can I assist you today?"
 
     async def _speak_translated(self, english_text: str) -> None:
         """Translates English text to target language when translator is active, then speaks it."""
@@ -1056,111 +1033,6 @@ class AsteriskVoiceSession(BaseTelephonySession):
             english_user_text = await self.translator.to_english(user_text)
             logger.info(f"🌐 [Translator STT -> LLM]: '{user_text}' => '{english_user_text}'")
 
-        # 0a. Instant Spoken Employee ID Fast-Path (HR mode only; skipped in multi-tenant headless mode)
-        if self._runtime is None and not self.verified_employee_id and not getattr(self, "_candidate_employee_id", None):
-            WORD_TO_DIGIT = {
-                "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3",
-                "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"
-            }
-            words = re.findall(r"\b[a-zA-Z0-9]+\b", (english_user_text or "").lower())
-            extracted_digits = "".join(WORD_TO_DIGIT.get(w, w if w.isdigit() else "") for w in words)
-            id_match = re.search(r"\b(10[0-1][0-9])\b", extracted_digits) or re.search(r"\b(10[0-1][0-9])\b", english_user_text or "")
-            if id_match:
-                candidate_id = id_match.group(1)
-                logger.info(f"⚡ [Fast-Path] Extracted spoken employee ID: {candidate_id}")
-                tool_fn = self._find_tool_by_name("get_employee_by_id")
-                exec_result = await default_tool_guardrail.execute_tool(
-                    tool_callable=tool_fn,
-                    tool_name="get_employee_by_id",
-                    tool_args={"employee_id": candidate_id},
-                    caller_employee_id=self.verified_employee_id,
-                    context=self.run_ctx,
-                    timeout_seconds=3.5,
-                ) if tool_fn else {"success": False}
-                if exec_result.get("success"):
-                    res_content = str(exec_result.get("data", ""))
-                    logger.info(f"✅ [Fast-Path Tool Result] get_employee_by_id -> {res_content[:100]}")
-                    verify_match = re.search(r"VERIFY WITH CALLER:\s*([^?]+\?)", res_content)
-                    if verify_match:
-                        verify_speech = verify_match.group(1).strip()
-                        self._candidate_employee_id = candidate_id
-                        name_match = re.search(r"ID \d+,\s*([^—\-\?]+)", verify_speech)
-                        if name_match:
-                            self._candidate_employee_name = name_match.group(1).strip()
-                        self.chat_ctx.add_message(role="user", content=english_user_text)
-                        self.chat_ctx.add_message(role="assistant", content=verify_speech)
-                        self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [User]: {user_text}")
-                        self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {verify_speech}")
-                        self._update_state("speaking")
-                        await self._speak_translated(verify_speech)
-                        if self.running:
-                            self._update_state("listening")
-                        return
-
-        # 0. Caller Identity Confirmation Guard (HR mode only)
-        if self._runtime is None and not self.verified_employee_id and getattr(self, "_candidate_employee_id", None):
-            cleaned_user = re.sub(r"[^\w\s]", "", (english_user_text or "").lower()).strip()
-            affirmations = {
-                "yes", "yeah", "yep", "ok", "okay", "thats me", "that is me",
-                "correct", "thats correct", "that is correct", "yes correct",
-                "right", "thats right", "that is right",
-                "sure", "it is me", "yes that is me", "yes thats me", "yes it is", "i am", "yes i am"
-            }
-            denials = {"no", "nope", "not me", "wrong", "thats not me", "that is not me", "incorrect"}
-
-            is_affirmation = any(aff == cleaned_user or cleaned_user.startswith(aff + " ") for aff in affirmations)
-            is_denial = any(den == cleaned_user or cleaned_user.startswith(den + " ") for den in denials)
-            has_other_intent = any(
-                kw in cleaned_user
-                for kw in ("leave", "salary", "pay", "attend", "punch", "wfh", "policy", "ticket", "benefit", "holiday", "calendar", "coordinator")
-            )
-
-            if is_affirmation and not has_other_intent:
-                self.verified_employee_id = self._candidate_employee_id
-                setattr(self.run_ctx.session, "verified_employee_id", self._candidate_employee_id)
-                emp_name = getattr(self, "_candidate_employee_name", None) or "there"
-                self._candidate_employee_id = None
-                logger.info(f"🔒 [Identity Verified] Confirmed employee {self.verified_employee_id} ({emp_name})")
-
-                confirm_speech = f"Thank you, {emp_name}! Your identity is confirmed. How can I assist you with HR today?"
-                self.chat_ctx.add_message(role="user", content=english_user_text)
-                self.chat_ctx.add_message(role="assistant", content=confirm_speech)
-                self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [User]: {user_text}")
-                self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {confirm_speech}")
-
-                self._update_state("speaking")
-                await self._speak_translated(confirm_speech)
-                if self.running:
-                    self._update_state("listening")
-                return
-
-            elif is_affirmation and has_other_intent:
-                self.verified_employee_id = self._candidate_employee_id
-                setattr(self.run_ctx.session, "verified_employee_id", self._candidate_employee_id)
-                emp_name = getattr(self, "_candidate_employee_name", None) or "there"
-                self._candidate_employee_id = None
-                logger.info(f"🔒 [Identity Verified] Confirmed employee {self.verified_employee_id} ({emp_name}) with intent")
-                self.chat_ctx.add_message(
-                    role="system",
-                    content=f"[System Note]: Caller identity confirmed as employee {self.verified_employee_id} ({emp_name}). Proceed to answer their request directly."
-                )
-
-            elif is_denial:
-                self._candidate_employee_id = None
-                self._candidate_employee_name = None
-                logger.info("⚠️ [Identity Denied] Caller indicated ID was incorrect.")
-                denial_speech = "I apologize. Please state your 4-digit employee ID again, or enter it using your phone keypad."
-                self.chat_ctx.add_message(role="user", content=english_user_text)
-                self.chat_ctx.add_message(role="assistant", content=denial_speech)
-                self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [User]: {user_text}")
-                self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {denial_speech}")
-
-                self._update_state("speaking")
-                await self._speak_translated(denial_speech)
-                if self.running:
-                    self._update_state("listening")
-                return
-
         # 1. Check RAG Retrieval
         rag_context_msg = await self._handle_rag(english_user_text)
 
@@ -1324,68 +1196,21 @@ class AsteriskVoiceSession(BaseTelephonySession):
                     tool_fn = self._find_tool_by_name(fn_name)
                     if tool_fn:
                         try:
-                            # 1 & 2 & 4. Execute through ToolExecutionGuardrail (least-privilege, timeout, breaker, sanitization)
-                            verified_id = self.verified_employee_id or getattr(self.run_ctx.session, "verified_employee_id", None)
+                            tool_timeout = 12.0 if self._runtime is not None else 3.5
                             if fn_name == "transfer_to_coordinator":
-                                # hold message (<=8s) + ring time + 5s grace + join; never cut the transfer short
                                 tool_timeout = float(os.environ.get("COORDINATOR_DIAL_TIMEOUT_SECONDS", "30")) + 25.0
-                            elif fn_name == "collect_employee_id_via_keypad":
-                                tool_timeout = 45.0
-                            elif self._runtime is not None:
-                                tool_timeout = 12.0
-                            else:
-                                tool_timeout = 3.5
                             exec_result = await default_tool_guardrail.execute_tool(
                                 tool_callable=tool_fn,
                                 tool_name=fn_name,
                                 tool_args=args,
-                                caller_employee_id=verified_id,
+                                caller_employee_id=None,
                                 context=self.run_ctx,
                                 timeout_seconds=tool_timeout,
                             )
 
-                            # Sync verified employee ID if identity tool just succeeded
-                            if fn_name in ("get_employee_by_id", "collect_employee_id_via_keypad"):
-                                emp_id_arg = args.get("employee_id")
-                                if emp_id_arg:
-                                    self._candidate_employee_id = str(emp_id_arg).strip()
-                                if exec_result.get("success") and "VERIFY WITH CALLER:" in str(exec_result.get("data", "")):
-                                    name_match = re.search(r"This is employee ID \d+,\s*([^—?]+)", str(exec_result["data"]))
-                                    if name_match:
-                                        self._candidate_employee_name = name_match.group(1).strip()
-                                        self.verified_employee_name = self._candidate_employee_name
-
-                            new_verified = getattr(self.run_ctx.session, "verified_employee_id", None)
-                            if new_verified and new_verified != self.verified_employee_id:
-                                self.verified_employee_id = new_verified
-                                logger.info(f"🔒 [Identity Locked] Session verified for employee {self.verified_employee_id}")
-
                             if exec_result["success"]:
                                 res_content = exec_result["data"]
                                 logger.info(f"✅ [Tool Result] {fn_name} -> {str(res_content)[:100]}")
-
-                                # Fast-path verification prompt to eliminate 7-8s secondary LLM inference delay
-                                if fn_name in ("get_employee_by_id", "collect_employee_id_via_keypad") and "VERIFY WITH CALLER:" in str(res_content):
-                                    verify_match = re.search(r"VERIFY WITH CALLER:\s*([^?]+\?)", str(res_content))
-                                    if verify_match:
-                                        verify_speech = verify_match.group(1).strip()
-                                        await self._speak_translated(verify_speech)
-                                        self.chat_ctx.add_message(role="assistant", content=verify_speech)
-                                        self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {verify_speech}")
-                                        continue
-
-                                # ── Template Fast-Path: skip second LLM call for known data tools ──
-                                # For structured data tools we can format a natural spoken reply
-                                # directly from the raw result, saving 15-35s of Ollama inference.
-                                template_reply = None if self._runtime is not None else self._format_tool_result_as_speech(fn_name, res_content)
-                                if template_reply:
-                                    logger.info(f"⚡ [Template Fast-Path] {fn_name} → skipping LLM summary call")
-                                    await self._speak_translated(template_reply)
-                                    self.chat_ctx.add_message(role="assistant", content=template_reply)
-                                    self._append_transcript_log(f"[{datetime.now().strftime('%H:%M:%S')}] [Assistant]: {template_reply}")
-                                    if self.running:
-                                        self._update_state("listening")
-                                    continue
 
                                 # Inject as user role instruction so the LLM immediately speaks the result to caller
                                 self.chat_ctx.add_message(
@@ -1463,85 +1288,10 @@ class AsteriskVoiceSession(BaseTelephonySession):
             logger.info(f"🎯 [Dynamic Tools] Selected {len(matched)} synced tools for turn")
             return matched
 
-        is_verified = bool(self.verified_employee_id)
-        if not is_verified:
-            msgs = self.chat_ctx.messages() if callable(self.chat_ctx.messages) else self.chat_ctx.messages
-            for msg in msgs:
-                content = str(getattr(msg, "content", "") or "").lower()
-                if (
-                    "identity locked to employee" in content
-                    or "your identity is confirmed" in content
-                    or "confirmed your identity" in content
-                    or "identity confirmed" in content
-                ):
-                    is_verified = True
-                    break
-
         # Dynamic Tool Discovery & Pruning via VoiceController
-        matched_tools = self.voice_controller.session_relevant_tools(user_text, is_verified=is_verified)
-        logger.info(f"🎯 [Dynamic Tools] Intent-routed {len(matched_tools)} tools for turn (verified={is_verified}, saving ~5,000 tokens)")
+        matched_tools = self.voice_controller.session_relevant_tools(user_text, is_verified=False)
+        logger.info(f"🎯 [Dynamic Tools] Intent-routed {len(matched_tools)} tools for turn")
         return matched_tools
-
-    def _format_tool_result_as_speech(self, tool_name: str, result: Any) -> Optional[str]:
-        """
-        Template-based fast-path: convert structured tool results into a natural
-        spoken reply WITHOUT calling the LLM. Returns None if the tool is not
-        handled here (falls back to LLM summarization).
-
-        Saves 15-35s of Ollama inference per tool turn for common data queries.
-        """
-        name = getattr(self, "verified_employee_name", None) or "there"
-        res = str(result)
-
-        try:
-            # ── Leave balance (all types) ──────────────────────────────────────
-            if tool_name == "get_all_leave_balances":
-                # Parse "Casual Leave: 4 available; Sick/Medical Leave: 5 available; ..."
-                pairs = re.findall(r"([A-Za-z /]+(?:Leave|LWP|LOP|Comp Off)[A-Za-z /]*?):\s*(\d+|unlimited)\s*available", res)
-                if pairs:
-                    parts = []
-                    for leave_type, count in pairs:
-                        parts.append(f"{leave_type.strip()} {count}")
-                    return f"Your leave balances are: {', '.join(parts)}. Is there anything else I can help you with?"
-
-            # ── Single leave type balance ──────────────────────────────────────
-            if tool_name == "get_leave_balance":
-                m = re.search(r"(\d+)\s+(?:days?\s+)?(?:of\s+)?(.+?)(?:\s+leave)?\s+(?:available|remaining|left)", res, re.I)
-                if m:
-                    return f"You have {m.group(1)} days of {m.group(2).strip()} leave available. Anything else?"
-                # Fallback: speak the raw result if short enough
-                if len(res) < 120:
-                    return f"{res.strip()} Is there anything else?"
-
-            # ── Attendance summary ─────────────────────────────────────────────
-            if tool_name in ("get_attendance_summary", "get_attendance"):
-                if len(res) < 200:
-                    # Strip internal labels and speak directly
-                    clean = re.sub(r"\[.*?\]", "", res).strip()
-                    return f"Here's your attendance summary: {clean}. Anything else I can help with?"
-
-            # ── Leave application result ───────────────────────────────────────
-            if tool_name in ("apply_leave", "submit_leave_request"):
-                if "success" in res.lower() or "applied" in res.lower() or "submitted" in res.lower():
-                    return f"Your leave request has been submitted successfully. You'll receive a confirmation email shortly. Is there anything else?"
-                if "error" in res.lower() or "fail" in res.lower():
-                    return f"I'm sorry, there was an issue submitting your leave request. {res[:80].strip()}. Please try again or contact HR."
-
-            # ── Holiday list ───────────────────────────────────────────────────
-            if tool_name in ("get_holidays", "list_holidays"):
-                if len(res) < 300:
-                    clean = re.sub(r"\[.*?\]", "", res).strip()
-                    return f"Here are the upcoming holidays: {clean}. Is there anything else?"
-
-            # ── Policy / RAG result ────────────────────────────────────────────
-            if tool_name in ("search_policy", "get_policy"):
-                if len(res) < 250:
-                    return f"{res.strip()} Is there anything else I can help you with?"
-
-        except Exception:
-            pass  # Any parsing error → fall back to LLM
-
-        return None  # Not handled → use LLM summarization
 
     def _find_tool_by_name(self, name: str) -> Optional[Callable]:
         """Matches tool name to tool in full registry."""

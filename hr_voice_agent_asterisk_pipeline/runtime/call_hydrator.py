@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from datasources.rest_api_source import RestApiSource
 from models.config_models import DataSourceConfig
-from models.llm_selector import build_llm_from_config, is_headless_mode
+from models.llm_selector import build_llm_from_config
 from models.llm_types import function_tool
 from pipeline.sarvam_stt import normalize_stt_lang
 
@@ -163,7 +163,7 @@ def resolve_voice_settings(
     voice_cfg = plat.get("voice_config") or {}
     configured = plat.get("configured_providers") or {}
     org_voice = (org or {}).get("voice_override") or {}
-    use_env = (not is_headless_mode()) if allow_env_fallback is None else bool(allow_env_fallback)
+    use_env = bool(allow_env_fallback)
 
     stt = dict(voice_cfg.get("stt") or {})
     tts = dict(voice_cfg.get("tts") or {})
@@ -679,18 +679,17 @@ def hydrate_call_runtime(
     plat = store.get_platform_config() or {}
     configured = plat.get("configured_providers") or {}
 
-    use_env = not is_headless_mode()
     llm_cfg = org.get("llm_override") or plat.get("llm_config")
     llm, choice = build_llm_from_config(
         llm_cfg,
         configured_llm_providers=configured.get("llm"),
-        allow_env_fallback=use_env,
+        allow_env_fallback=False,
     )
     voice = resolve_voice_settings(
         plat,
         org,
         preferred_language=preferred_language,
-        allow_env_fallback=use_env,
+        allow_env_fallback=False,
     )
 
     credits = org.get("credits") or {}

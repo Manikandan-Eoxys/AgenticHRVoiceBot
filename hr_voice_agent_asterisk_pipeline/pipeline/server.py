@@ -37,13 +37,10 @@ from config import (
     ARI_PASSWORD,
     ARI_APP_NAME,
 )
-COORDINATOR_PHONE_NUMBER = os.environ.get("COORDINATOR_PHONE_NUMBER", "+918925355704")
 from controllers.agentVoiceController import prewarm_worker_resources
 from controllers.global_monitor_fsm import start_global_monitor
-from database.db import run_startup_check
 from security.call_blocklist import is_number_blocked
 from services.monitoring_handler import install_monitoring_handler
-from goals.email_approval import start_email_approval_daemon
 from audio.audiosocket import (
     read_packet,
     HEADER_SIZE,
@@ -88,21 +85,14 @@ class AsteriskServer:
     async def start(self) -> None:
         """Starts the AudioSocket TCP server and (optionally) ARI WebSocket listener."""
         logger.info(f"🚀 Initializing Asterisk Telephony Daemon (App: {ARI_APP_NAME})...")
-        headless = os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
         ari_enabled = os.getenv("ARI_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
 
         # Start Global Monitor FSM thread & background scheduler
         start_global_monitor()
         try:
-            prewarm_worker_resources(None if headless else run_startup_check)
+            prewarm_worker_resources(None)
         except Exception:
             logger.exception("Worker prewarm completed with warnings (continuing).")
-
-        if not headless:
-            try:
-                start_email_approval_daemon(poll_interval=15)
-            except Exception as e:
-                logger.warning(f"Could not start email approval daemon: {e}")
 
         self.http_session = await self._get_http_session()
 

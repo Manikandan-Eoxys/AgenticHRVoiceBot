@@ -45,8 +45,13 @@ DEFAULT_ICE_SERVERS = ({"urls": "stun:stun.l.google.com:19302"},)
 PENDING_SESSION_TTL_SECONDS = 300
 
 
-def _err(status: int, code: str, message: Optional[str] = None) -> web.Response:
-    body: Dict[str, Any] = {"error": code, "error_code": code}
+def _err(status: int, code: str, message: Optional[str] = None, correlation_id: Optional[str] = None) -> web.Response:
+    body: Dict[str, Any] = {
+        "error": code,
+        "error_code": code,
+        "retryable": status in (408, 429, 500, 502, 503, 504),
+        "correlation_id": correlation_id or str(uuid.uuid4()),
+    }
     if message:
         body["message"] = message
     return web.json_response(body, status=status)
@@ -420,7 +425,7 @@ class WebCallServer:
         max_seconds: int,
     ) -> tuple[Optional[ActiveCall], Optional[web.Response]]:
         s = self.settings
-        ice_servers = [RTCIceServer(**i) for i in s.ice_servers]
+        ice_servers = [RTCIceServer(**i) for i in self._effective_ice_servers()]
         pc = RTCPeerConnection(RTCConfiguration(iceServers=ice_servers))
         bridge = WebCallBridge(
             call_id,

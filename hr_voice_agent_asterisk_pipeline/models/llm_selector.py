@@ -59,10 +59,6 @@ class LLMChoice:
         return f"local Ollama ({self.ollama_model}) - {self.reason}"
 
 
-def is_headless_mode() -> bool:
-    return os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
-
-
 def _setting(name: str, default: str = "") -> str:
     try:
         import config
@@ -147,7 +143,7 @@ def build_llm_from_config(
     """Build a per-call LLM from synced llm_override / platform llm_config."""
     ollama_model = _setting("OLLAMA_MODEL", "qwen3:8b")
     ollama_url = _setting("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-    use_env = (not is_headless_mode()) if allow_env_fallback is None else bool(allow_env_fallback)
+    use_env = bool(allow_env_fallback)
     cfg = dict(llm_cfg or {})
     provider = str(cfg.get("provider") or "").strip().lower()
 
@@ -215,9 +211,7 @@ def build_llm_from_config(
 
 
 def resolve_runtime_llm_choice(store: Optional[Any] = None) -> LLMChoice:
-    """Resolve current active LLM choice: synced ReplicaStore in headless mode, else .env."""
-    if not is_headless_mode():
-        return get_llm_choice()
+    """Resolve current active LLM choice from synced ReplicaStore."""
     if store is None:
         from runtime.replica_store import get_replica_store
         store = get_replica_store()

@@ -38,7 +38,7 @@ class ReplicaStore:
     """
 
     def __init__(self, db_path: Optional[str | Path] = None) -> None:
-        resolved = Path(db_path or os.getenv("REPLICA_DB_PATH") or DEFAULT_DB_PATH)
+        resolved = Path(db_path or os.getenv("REPLICA_DB_PATH") or os.getenv("REPLICA_DB_URL") or DEFAULT_DB_PATH)
         resolved.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = resolved
         self._lock = threading.RLock()

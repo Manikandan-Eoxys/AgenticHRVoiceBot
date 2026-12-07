@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from aiohttp import web
@@ -16,8 +17,16 @@ from runtime.vector_store import TenantVectorStore, get_vector_store
 logger = logging.getLogger("webcall.sync")
 
 
-def _err(status: int, code: str, message: str) -> web.Response:
-    return web.json_response({"error_code": code, "message": message}, status=status)
+def _err(status: int, code: str, message: str, correlation_id: Optional[str] = None) -> web.Response:
+    return web.json_response(
+        {
+            "error_code": code,
+            "message": message,
+            "retryable": status in (408, 429, 500, 502, 503, 504),
+            "correlation_id": correlation_id or str(uuid.uuid4()),
+        },
+        status=status,
+    )
 
 
 class SyncRouteHandler:
@@ -36,10 +45,18 @@ class SyncRouteHandler:
         self.active_webcall_count_fn = active_webcall_count_fn
 
     def _outbound_api_key(self) -> str:
-        return os.getenv("VOICE_AGENT_OUTBOUND_API_KEY", "voice-agent-sync-key-2026").strip()
+        return (
+            os.getenv("VOICE_AGENT_OUTBOUND_API_KEY")
+            or os.getenv("SYNC_SERVICE_API_KEY")
+            or "voice-agent-sync-key-2026"
+        ).strip()
 
     def _hmac_secret(self) -> str:
-        return os.getenv("VOICE_AGENT_HMAC_SECRET", "voice-agent-hmac-shared-secret-2026").strip()
+        return (
+            os.getenv("VOICE_AGENT_HMAC_SECRET")
+            or os.getenv("WEBHOOK_SIGNING_SECRET")
+            or "voice-agent-hmac-shared-secret-2026"
+        ).strip()
 
     async def _verify_and_read(self, request: web.Request) -> Tuple[Optional[bytes], Optional[web.Response]]:
         raw = await request.read()
@@ -123,7 +140,15 @@ class SyncRouteHandler:
             len(payload.get("actions") or []),
             len(payload.get("tools") or []),
         )
-        return self._reply_and_cache(idemp, 200, {"status": "SYNCED", "tenant_key": tenant_key})
+        return self._reply_and_cache(
+            idemp,
+            200,
+            {
+                "status": "SYNCED",
+                "tenant_key": tenant_key,
+                "phone_numbers_mapped": len(payload.get("phone_numbers_e164") or []),
+            },
+        )
 
     async def delete_organization(self, request: web.Request) -> web.Response:
         _, err_resp = await self._verify_and_read(request)
@@ -153,15 +178,20 @@ class SyncRouteHandler:
 
         if "available_minutes" not in payload:
             return _err(400, "INVALID_PAYLOAD", "available_minutes is required")
+        avail = float(payload["available_minutes"])
         updated = self.store.update_credits(
             tenant_key,
-            float(payload["available_minutes"]),
+            avail,
             payload.get("auto_recharge_enabled"),
         )
         if not updated:
             return _err(404, "TENANT_NOT_FOUND", f"Organization '{tenant_key}' is not synced")
-        logger.info("[SYNC] Credits updated for '%s': available_minutes=%s", tenant_key, payload["available_minutes"])
-        return self._reply_and_cache(idemp, 200, {"status": "UPDATED", "tenant_key": tenant_key})
+        logger.info("[SYNC] Credits updated for '%s': available_minutes=%s", tenant_key, avail)
+        return self._reply_and_cache(
+            idemp,
+            200,
+            {"status": "UPDATED", "tenant_key": tenant_key, "available_minutes": avail},
+        )
 
     async def upsert_document(self, request: web.Request) -> web.Response:
         raw, err_resp = await self._verify_and_read(request)
@@ -184,7 +214,12 @@ class SyncRouteHandler:
         return self._reply_and_cache(
             idemp,
             200,
-            {"status": "INDEXED", "document_id": doc_id, "indexed_chunks": indexed_chunks},
+            {
+                "status": "INDEXED",
+                "document_id": doc_id,
+                "version": payload.get("version", 1),
+                "indexed_chunks": indexed_chunks,
+            },
         )
 
     async def delete_document(self, request: web.Request) -> web.Response:
@@ -196,9 +231,13 @@ class SyncRouteHandler:
             return cached
         tenant_key = request.match_info["tenantKey"].strip().lower()
         doc_id = request.match_info["docId"].strip()
-        self.vector_store.delete_document(tenant_key, doc_id)
-        logger.info("[SYNC] Deleted doc=%s tenant=%s", doc_id, tenant_key)
-        return self._reply_and_cache(idemp, 200, {"status": "DELETED", "document_id": doc_id})
+        deleted_chunks = self.vector_store.delete_document(tenant_key, doc_id)
+        logger.info("[SYNC] Deleted doc=%s tenant=%s chunks=%d", doc_id, tenant_key, deleted_chunks)
+        return self._reply_and_cache(
+            idemp,
+            200,
+            {"status": "DELETED", "document_id": doc_id, "deleted_chunks": deleted_chunks},
+        )
 
     async def reindex_tenant(self, request: web.Request) -> web.Response:
         raw, err_resp = await self._verify_and_read(request)

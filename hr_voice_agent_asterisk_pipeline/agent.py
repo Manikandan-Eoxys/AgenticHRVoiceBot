@@ -49,17 +49,10 @@ from config import (
 )
 from controllers.agentVoiceController import prewarm_worker_resources
 from controllers.global_monitor_fsm import start_global_monitor, global_monitor_running
-from database.db import run_startup_check
-from goals.email_approval import start_email_approval_daemon
 from services.monitoring_handler import install_monitoring_handler
 from pipeline.server import AsteriskServer
 
 logger = logging.getLogger("agent")
-
-
-def _headless_mode() -> bool:
-    import os
-    return os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _ari_enabled() -> bool:
@@ -68,8 +61,7 @@ def _ari_enabled() -> bool:
 
 
 def validate_config() -> bool:
-    """Validates required telephony and model settings before starting."""
-    headless = _headless_mode()
+    """Validates required telephony settings before starting."""
     missing = []
     if _ari_enabled():
         if not ARI_URL:
@@ -78,11 +70,6 @@ def validate_config() -> bool:
             missing.append("ARI_USER")
         if not ARI_PASSWORD:
             missing.append("ARI_PASSWORD")
-    if not headless:
-        if not STT_API_KEY:
-            missing.append("STT_API_KEY")
-        if not TTS_API_KEY:
-            missing.append("TTS_API_KEY")
 
     if missing:
         logger.error(f"❌ Missing required environment configuration: {', '.join(missing)}")
@@ -95,7 +82,6 @@ def validate_config() -> bool:
         logger.info("   • ARI:            Disabled (ARI_ENABLED=0 — WebRTC + AudioSocket mode)")
     logger.info(f"   • AudioSocket:    {AST_BRIDGE_HOST}:{AST_BRIDGE_PORT} (Advertised: {AST_BRIDGE_ADVERTISE_HOST})")
     logger.info(f"   • Audio Format:   8000 Hz Linear 16-bit PCM (slin)")
-    logger.info(f"   • Headless Mode:  {headless}")
     from models.llm_selector import resolve_runtime_llm_choice
     logger.info(f"   • Default LLM:    {resolve_runtime_llm_choice().describe()}")
     return True
@@ -121,21 +107,13 @@ async def run_asterisk_telephony_server() -> None:
         start_global_monitor()
         logger.info("📊 GlobalMonitorFSM started in background thread.")
 
-    # 4. Prewarm shared worker resources (skip HR MySQL check in HEADLESS_MODE)
+    # 4. Prewarm shared worker resources
     try:
-        prewarm_worker_resources(None if _headless_mode() else run_startup_check)
+        prewarm_worker_resources(None)
     except Exception as e:
         logger.warning(f"Startup prewarm notice: {e}")
 
-    # 5. Start email approval polling daemon only in legacy HR mode
-    if not _headless_mode():
-        try:
-            start_email_approval_daemon(poll_interval=15)
-            logger.info("📧 Email approval daemon running (interval=15s).")
-        except Exception as e:
-            logger.warning(f"Email approval daemon notice: {e}")
-
-    # 5b. Initialize encrypted replica store, vector store, and webhook DLQ worker
+    # 5. Initialize encrypted replica store, vector store, and webhook DLQ worker
     from runtime.replica_store import get_replica_store
     from runtime.vector_store import get_vector_store
     from runtime.webhooks import get_webhook_dispatcher

@@ -27,17 +27,12 @@ import atexit
 import asyncio
 import multiprocessing
 from enum import Enum, auto
-from typing import Any, Optional, Callable, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from goals.base import GoalService
+from typing import Any, Optional, Callable
 
 from config import (
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
-    SYSTEM_PROMPT,
 )
-from integrations.sync_scheduler import start_scheduler, stop_scheduler
 from controllers.global_monitor_fsm import report_agent_event
 from controllers.agentToolsController import AgentToolsController
 
@@ -126,8 +121,6 @@ def prewarm_worker_resources(startup_checks: Callable[[], None] | None = None) -
     if _scheduler_started:
         return
 
-    start_scheduler()
-    atexit.register(stop_scheduler)
     _scheduler_started = True
     _prime_ollama_model(OLLAMA_BASE_URL, OLLAMA_MODEL)
     if startup_checks:
@@ -153,8 +146,8 @@ class AsteriskVoiceController:
         room_name: str = "",
         ollama_model: str = OLLAMA_MODEL,
         ollama_base_url: str = OLLAMA_BASE_URL,
-        system_prompt: str = SYSTEM_PROMPT,
-        goal_classes: list[type[GoalService]] | None = None,
+        system_prompt: str = "",
+        goal_classes: list[Any] | None = None,
         call_type: str = "inbound",
         job_ctx: Any = None,
         collector: Any = None,
@@ -217,12 +210,7 @@ class AsteriskVoiceController:
         self.call_metadata: dict = call_metadata or {}
 
         # Tools Controller manages domain goal services & tools (empty in multi-tenant headless mode)
-        effective_goals = goal_classes
-        if effective_goals is None and (
-            (self.call_metadata and self.call_metadata.get("tenant_key"))
-            or os.getenv("HEADLESS_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
-        ):
-            effective_goals = []
+        effective_goals = [] if goal_classes is None else goal_classes
         self.tools_controller: AgentToolsController = AgentToolsController(
             goal_classes=effective_goals,
             call_type=self.call_type,
@@ -483,58 +471,6 @@ class AsteriskVoiceController:
 
     def get_all_tools(self) -> list[Callable]:
         return self.tools_controller.get_all_tools()
-
-    @property
-    def identity_service(self) -> Optional[Any]:
-        return self.tools_controller.identity_service
-
-    @property
-    def leave_balance_service(self) -> Optional[Any]:
-        return self.tools_controller.leave_balance_service
-
-    @property
-    def leave_application_service(self) -> Optional[Any]:
-        return self.tools_controller.leave_application_service
-
-    @property
-    def leave_status_service(self) -> Optional[Any]:
-        return self.tools_controller.leave_status_service
-
-    @property
-    def attendance_service(self) -> Optional[Any]:
-        return self.tools_controller.attendance_service
-
-    @property
-    def wfh_service(self) -> Optional[Any]:
-        return self.tools_controller.wfh_service
-
-    @property
-    def payroll_service(self) -> Optional[Any]:
-        return self.tools_controller.payroll_service
-
-    @property
-    def hr_policy_service(self) -> Optional[Any]:
-        return self.tools_controller.hr_policy_service
-
-    @property
-    def calendar_service(self) -> Optional[Any]:
-        return self.tools_controller.calendar_service
-
-    @property
-    def reminders_service(self) -> Optional[Any]:
-        return self.tools_controller.reminders_service
-
-    @property
-    def insurance_service(self) -> Optional[Any]:
-        return self.tools_controller.insurance_service
-
-    @property
-    def coordinator_service(self) -> Optional[Any]:
-        return self.tools_controller.coordinator_service
-
-    @property
-    def outbound_verification_service(self) -> Optional[Any]:
-        return self.tools_controller.outbound_verification_service
 
     def disable_goal(self, goal_id: str) -> None:
         self.tools_controller.disable_goal(goal_id)

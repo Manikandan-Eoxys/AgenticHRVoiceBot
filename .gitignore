@@ -70,3 +70,18 @@ hr_voice_agent_asterisk_pipeline/certs/
 /models/
 hr_voice_agent_asterisk_pipeline/models/mms-tts-tam/
 
+# Python virtual environments
+.venv/
+.venv_speech/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Model files
+*.pt
+*.pth
+*.ckpt

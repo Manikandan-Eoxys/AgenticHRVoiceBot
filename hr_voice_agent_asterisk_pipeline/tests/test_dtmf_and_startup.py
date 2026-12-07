@@ -87,24 +87,15 @@ def test_dtmf_wait_for_id():
 
 
 def test_asterisk_config_validation(monkeypatch):
-    # Legacy mode requires static STT/TTS env keys
-    monkeypatch.setenv("HEADLESS_MODE", "0")
     monkeypatch.setenv("ARI_ENABLED", "1")
     with patch("agent.ARI_URL", "http://127.0.0.1:8088/ari"), \
          patch("agent.ARI_USER", "asterisk"), \
-         patch("agent.ARI_PASSWORD", "secret"), \
-         patch("agent.STT_API_KEY", "stt-test-key"), \
-         patch("agent.TTS_API_KEY", "tts-test-key"):
+         patch("agent.ARI_PASSWORD", "secret"):
         assert validate_config()
 
-    # When key is missing in legacy mode
-    with patch("agent.STT_API_KEY", ""):
-        assert not validate_config()
-    with patch("agent.TTS_API_KEY", ""):
+    with patch("agent.ARI_PASSWORD", ""):
         assert not validate_config()
 
-    # Headless mode relies on synced Control Plane credentials, not .env STT/TTS keys
-    monkeypatch.setenv("HEADLESS_MODE", "1")
     monkeypatch.setenv("ARI_ENABLED", "0")
-    with patch("agent.STT_API_KEY", ""), patch("agent.TTS_API_KEY", ""):
+    with patch("agent.ARI_URL", ""), patch("agent.ARI_USER", ""), patch("agent.ARI_PASSWORD", ""):
         assert validate_config()
