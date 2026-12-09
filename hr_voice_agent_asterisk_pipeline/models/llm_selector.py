@@ -32,8 +32,13 @@ PROVIDER_DEFAULT_MODELS: Dict[str, str] = {
     "openrouter": "qwen/qwen-2.5-72b-instruct",
     "groq": "openai/gpt-oss-120b",
     "grok": "grok-3-mini",
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.5-flash-lite",
     "ollama": "qwen3:8b",
+}
+
+_DEPRECATED_MODEL_ALIASES: Dict[str, str] = {
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "models/gemini-2.5-flash": "gemini-3.5-flash-lite",
 }
 
 
@@ -187,7 +192,10 @@ def build_llm_from_config(
 
     api_key = str(cfg.get("api_key") or "").strip()
     if provider in PROVIDER_BASE_URLS and _valid_key(api_key):
-        model = str(cfg.get("model") or PROVIDER_DEFAULT_MODELS.get(provider, "gpt-4o-mini")).strip()
+        raw_model = str(cfg.get("model") or PROVIDER_DEFAULT_MODELS.get(provider, "gpt-4o-mini")).strip()
+        model = _DEPRECATED_MODEL_ALIASES.get(raw_model, raw_model)
+        if model != raw_model:
+            logger.info("Upgraded deprecated model '%s' -> '%s'.", raw_model, model)
         base_url = str(cfg.get("base_url") or PROVIDER_BASE_URLS[provider]).strip()
         choice = LLMChoice(provider, model, base_url, api_key, "synced_config", ollama_model, ollama_url, temp, max_tok)
         return build_llm(choice), choice

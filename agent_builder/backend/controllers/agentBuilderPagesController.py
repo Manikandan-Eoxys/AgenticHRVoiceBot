@@ -320,3 +320,45 @@ class AgentBuilderPagesController:
 
 # Module-level singleton
 pages_controller = AgentBuilderPagesController()
+
+
+def _runtime_agent_config_path() -> Path:
+    """Locate the runtime `agent_config.json` across supported pipeline directories."""
+    repo_root = _BUILDER_ROOT.parent
+    for folder in ("hr_voice_agent_asterisk_pipeline", "hr_voice_agent_livekit_pipeline", "hr_voice_agent"):
+        candidate = repo_root / folder / "config" / "agent_config.json"
+        if candidate.exists():
+            return candidate
+    return repo_root / "hr_voice_agent_asterisk_pipeline" / "config" / "agent_config.json"
+
+
+async def get_agent_config() -> dict:
+    """Return the current `agent_config.json` contents for `pages_router.py`."""
+    cfg_path = _runtime_agent_config_path()
+    if not cfg_path.exists():
+        return {"status": "error", "message": f"Config file not found: {cfg_path}"}
+    try:
+        return {"status": "ok", "config": json.loads(cfg_path.read_text(encoding="utf-8"))}
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}
+
+
+async def update_agent_config(body: dict[str, Any]) -> dict:
+    """Write updated configuration to `agent_config.json` for `pages_router.py`."""
+    if not isinstance(body, dict):
+        return {"status": "error", "message": "Request body must be a JSON object."}
+    cfg_path = _runtime_agent_config_path()
+    try:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(body, indent=2), encoding="utf-8")
+        return {"status": "ok", "message": "Configuration updated.", "config": body}
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}
+
+
+async def list_goals() -> dict:
+    """Return goals defined in `agent_config.json` for `pages_router.py`."""
+    res = await get_agent_config()
+    if res.get("status") != "ok":
+        return {"status": "ok", "goals": []}
+    return {"status": "ok", "goals": res["config"].get("goals", [])}

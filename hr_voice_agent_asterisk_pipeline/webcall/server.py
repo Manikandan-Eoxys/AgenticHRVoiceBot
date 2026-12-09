@@ -100,6 +100,22 @@ class WebCallServer:
         self._stop = asyncio.Event()
 
     def _effective_ice_servers(self) -> tuple:
+        plat = self.store.get_platform_config() or {}
+        ast_cfg = plat.get("asterisk_server") if isinstance(plat.get("asterisk_server"), dict) else {}
+        if ast_cfg:
+            servers = []
+            stun = str(ast_cfg.get("stun_server") or "").strip()
+            if stun:
+                servers.append({"urls": stun if stun.startswith("stun:") else f"stun:{stun}"})
+            if ast_cfg.get("turn_enabled") and ast_cfg.get("turn_server_url"):
+                turn_entry: Dict[str, Any] = {"urls": str(ast_cfg["turn_server_url"]).strip()}
+                if ast_cfg.get("turn_username"):
+                    turn_entry["username"] = str(ast_cfg["turn_username"]).strip()
+                if ast_cfg.get("turn_password"):
+                    turn_entry["credential"] = str(ast_cfg["turn_password"]).strip()
+                servers.append(turn_entry)
+            if servers:
+                return tuple(servers)
         return self.settings.ice_servers or DEFAULT_ICE_SERVERS
 
     # ── lifecycle ────────────────────────────────────────────────────────────

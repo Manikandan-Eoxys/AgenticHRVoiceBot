@@ -293,6 +293,56 @@ class ReplicaStore:
             digits = norm.lstrip("+")
             return self._did_to_tenant.get(digits)
 
+    def resolve_tenant_by_endpoint_or_exten(
+        self,
+        channel_name: Optional[str] = None,
+        dialed_exten: Optional[str] = None,
+        header_tenant: Optional[str] = None,
+    ) -> Optional[str]:
+        """Fallback tenant resolution for non-DID calls (WebRTC extensions, SIP headers, trunks)."""
+        with self._lock:
+            if header_tenant:
+                h_norm = header_tenant.strip().lower()
+                if h_norm in self._orgs:
+                    return h_norm
+
+            ep_name = ""
+            if channel_name and "/" in channel_name:
+                # e.g. "PJSIP/webrtc-client-00000001" -> "webrtc-client"
+                tail = channel_name.split("/", 1)[1]
+                ep_name = tail.rsplit("-", 1)[0].strip().lower() if "-" in tail else tail.strip().lower()
+            ext = (dialed_exten or "").strip().lower()
+
+            for key, org in self._orgs.items():
+                telephony = org.get("telephony_config") or {}
+                # WebRTC endpoint/extension match
+                webrtc_ep = telephony.get("webrtc_endpoint") or org.get("webrtc_endpoint") or {}
+                for cand in (
+                    telephony.get("webrtc_extension"),
+                    webrtc_ep.get("extension"),
+                    webrtc_ep.get("endpointName"),
+                    webrtc_ep.get("endpoint_name"),
+                ):
+                    c = str(cand or "").strip().lower()
+                    if c and (c == ext or c == ep_name):
+                        return key
+
+                # Softphone extensions match
+                for item in (telephony.get("sip_extensions") or org.get("sip_extensions") or []):
+                    if not isinstance(item, dict) or item.get("isActive") is False:
+                        continue
+                    for cand in (item.get("extension"), item.get("username")):
+                        c = str(cand or "").strip().lower()
+                        if c and (c == ext or c == ep_name):
+                            return key
+
+                # Inbound SIP trunk name match
+                inbound = (telephony.get("inbound_sip_trunk") or (org.get("sip_trunks") or {}).get("inbound") or {})
+                trunk_name = str(inbound.get("trunkName") or inbound.get("trunk_name") or "").strip().lower()
+                if trunk_name and trunk_name == ep_name:
+                    return key
+        return None
+
     def synced_organization_count(self) -> int:
         with self._lock:
             return len(self._orgs)

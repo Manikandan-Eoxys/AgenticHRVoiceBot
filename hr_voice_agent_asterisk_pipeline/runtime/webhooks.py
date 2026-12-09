@@ -29,21 +29,48 @@ class WebhookDispatcher:
         self._dlq_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
 
-    def _inbound_api_key(self) -> str:
+    def _tenant_callbacks(self, tenant_key: Optional[str]) -> Dict[str, Any]:
+        if not tenant_key:
+            return {}
+        org = self.store.get_organization(tenant_key) or {}
+        cb = org.get("callbacks")
+        if isinstance(cb, dict):
+            return cb
+        telephony = org.get("telephony_config") or {}
+        cb2 = telephony.get("callbacks")
+        return cb2 if isinstance(cb2, dict) else {}
+
+    def _inbound_api_key(self, tenant_key: Optional[str] = None) -> str:
+        t_cb = self._tenant_callbacks(tenant_key)
+        t_key = t_cb.get("api_key") or t_cb.get("service_api_key")
+        if isinstance(t_key, str) and t_key.strip():
+            return t_key.strip()
         return (
             os.getenv("VOICE_AGENT_INBOUND_API_KEY")
             or os.getenv("SYNC_SERVICE_API_KEY")
             or "voice-agent-webhook-key-2026"
         ).strip()
 
-    def _hmac_secret(self) -> str:
+    def _hmac_secret(self, tenant_key: Optional[str] = None) -> str:
+        t_cb = self._tenant_callbacks(tenant_key)
+        t_secret = t_cb.get("hmac_secret")
+        if isinstance(t_secret, str) and t_secret.strip():
+            return t_secret.strip()
         return (
             os.getenv("VOICE_AGENT_HMAC_SECRET")
             or os.getenv("WEBHOOK_SIGNING_SECRET")
             or "voice-agent-hmac-shared-secret-2026"
         ).strip()
 
-    def _resolve_url(self, callback_key: str, default_path: str) -> str:
+    def _resolve_url(self, callback_key: str, default_path: str, tenant_key: Optional[str] = None) -> str:
+        t_cb = self._tenant_callbacks(tenant_key)
+        t_url = t_cb.get(callback_key)
+        if t_url and isinstance(t_url, str) and t_url.strip():
+            return t_url.strip()
+        t_base = t_cb.get("callback_base_url") or t_cb.get("base_url")
+        if t_base and isinstance(t_base, str) and t_base.strip():
+            return f"{t_base.strip().rstrip('/')}/api/v1/webhooks/voice-agent{default_path}"
+
         plat = self.store.get_platform_config() or {}
         callbacks = plat.get("callbacks") or {}
         url = callbacks.get(callback_key)
@@ -60,18 +87,20 @@ class WebhookDispatcher:
         correlation_id: Optional[str] = None,
         timeout_sec: float = 5.0,
         max_attempts: int = 2,
+        tenant_key: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         corr = correlation_id or str(uuid.uuid4())
         last_err: Optional[Exception] = None
         last_status = 0
         last_body: Dict[str, Any] = {}
+        eff_tenant = tenant_key or payload.get("tenant_key")
 
         for attempt in range(1, max_attempts + 1):
             headers = {
                 "Content-Type": "application/json",
-                "X-Service-Api-Key": self._inbound_api_key(),
-                "X-Webhook-Signature": sign_hmac_header(self._hmac_secret(), raw_body),
+                "X-Service-Api-Key": self._inbound_api_key(eff_tenant),
+                "X-Webhook-Signature": sign_hmac_header(self._hmac_secret(eff_tenant), raw_body),
                 "Idempotency-Key": idempotency_key,
                 "X-Correlation-Id": corr,
             }
@@ -106,7 +135,7 @@ class WebhookDispatcher:
         channel_type: str,
         handle: str,
     ) -> Tuple[int, Dict[str, Any]]:
-        url = self._resolve_url("otp_request_url", "/otp/request")
+        url = self._resolve_url("otp_request_url", "/otp/request", tenant_key=tenant_key)
         payload = {
             "tenant_key": tenant_key,
             "external_call_id": external_call_id,
@@ -124,7 +153,7 @@ class WebhookDispatcher:
         handle: str,
         otp_code: str,
     ) -> Tuple[int, Dict[str, Any]]:
-        url = self._resolve_url("otp_confirm_url", "/otp/confirm")
+        url = self._resolve_url("otp_confirm_url", "/otp/confirm", tenant_key=tenant_key)
         payload = {
             "tenant_key": tenant_key,
             "external_call_id": external_call_id,
@@ -144,7 +173,7 @@ class WebhookDispatcher:
         arguments: Dict[str, Any],
         idempotency_key: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        url = self._resolve_url("tool_execute_url", "/tool-execute")
+        url = self._resolve_url("tool_execute_url", "/tool-execute", tenant_key=tenant_key)
         payload = {
             "tenant_key": tenant_key,
             "external_call_id": external_call_id,
@@ -166,7 +195,7 @@ class WebhookDispatcher:
         priority: str = "MEDIUM",
         department_hint: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        url = self._resolve_url("tickets_url", "/tickets")
+        url = self._resolve_url("tickets_url", "/tickets", tenant_key=tenant_key)
         payload: Dict[str, Any] = {
             "tenant_key": tenant_key,
             "external_call_id": external_call_id,
@@ -188,9 +217,9 @@ class WebhookDispatcher:
         payload: Dict[str, Any],
         idempotency_key: Optional[str] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        url = self._resolve_url("call_completed_url", "/call-completed")
         ext_id = payload.get("external_call_id", "unknown")
         tenant_key = str(payload.get("tenant_key") or "").strip().lower()
+        url = self._resolve_url("call_completed_url", "/call-completed", tenant_key=tenant_key or None)
         idemp = idempotency_key or f"call-end:{tenant_key}:{ext_id}"
         corr_id = str(uuid.uuid4())
 

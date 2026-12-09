@@ -8,7 +8,7 @@ Features:
   - Inter-digit timeout (emits buffered digits if user pauses)
   - Target length detection (e.g. 4 digits for employee ID)
   - Hash '#' delimiter completion
-  - Async awaitable collection for tool actions (e.g. collect_employee_id_via_keypad)
+  - Async awaitable collection for tool actions (e.g. collect_id_via_keypad)
 """
 
 from __future__ import annotations
@@ -117,7 +117,7 @@ class DtmfBuffer:
     async def wait_for_id(self, timeout: float = 25.0) -> Optional[str]:
         """
         Awaits collection of employee ID digits from keypad.
-        Used by IdentityVerificationService.collect_employee_id_via_keypad.
+        Used by keypad ID collection tools.
         """
         self._completion_event.clear()
         self._collected_id = None

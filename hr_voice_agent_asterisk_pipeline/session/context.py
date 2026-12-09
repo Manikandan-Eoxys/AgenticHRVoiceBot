@@ -138,10 +138,10 @@ class CallContext:
     created_at: float = field(default_factory=time.time)
 
     # Verification state (Identity Verification goal)
-    employee_verified: bool = False
-    employee_id: Optional[str] = None
-    employee_name: Optional[str] = None
-    employee_data: Dict[str, Any] = field(default_factory=dict)
+    caller_verified: bool = False
+    caller_id: Optional[str] = None
+    caller_name: Optional[str] = None
+    caller_data: Dict[str, Any] = field(default_factory=dict)
 
     # Telephony session and pipeline references
     session: Optional[BaseTelephonySession] = None
@@ -171,12 +171,12 @@ class CallContext:
             asyncio.create_task(self.session.hangup())
 
     @property
-    def verified_employee_id(self) -> Optional[str]:
-        return self.employee_id
+    def verified_caller_id(self) -> Optional[str]:
+        return self.caller_id
 
-    @verified_employee_id.setter
-    def verified_employee_id(self, val: Optional[str]) -> None:
-        self.employee_id = val
+    @verified_caller_id.setter
+    def verified_caller_id(self, val: Optional[str]) -> None:
+        self.caller_id = val
 
     async def transfer_call(self, target: str) -> bool:
         """Transfers the underlying telephony session."""
@@ -195,13 +195,13 @@ class CallContext:
             return await self.session.wait_for_playout(timeout=timeout)
         return True
 
-    def mark_verified(self, emp_id: str, emp_name: str, data: Optional[Dict[str, Any]] = None) -> None:
-        """Marks employee as authenticated."""
-        self.employee_verified = True
-        self.employee_id = emp_id
-        self.employee_name = emp_name
+    def mark_verified(self, caller_id: str, caller_name: str, data: Optional[Dict[str, Any]] = None) -> None:
+        """Marks caller as authenticated."""
+        self.caller_verified = True
+        self.caller_id = caller_id
+        self.caller_name = caller_name
         if data:
-            self.employee_data = data
-        self.metadata["verified_employee_id"] = emp_id
-        self.metadata["verified_employee_name"] = emp_name
-        logger.info(f"🔒 [CallContext {self.call_id}] Employee identity verified: {emp_name} (ID: {emp_id})")
+            self.caller_data = data
+        self.metadata["verified_caller_id"] = caller_id
+        self.metadata["verified_caller_name"] = caller_name
+        logger.info(f"🔒 [CallContext {self.call_id}] Caller identity verified: {caller_name} (ID: {caller_id})")

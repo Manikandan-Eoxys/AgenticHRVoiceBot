@@ -1,6 +1,7 @@
 """webcall/sync_routes.py - Push-Sync API & Health endpoints for core-platform-service."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from aiohttp import web
 
+from runtime.asterisk_sync import sync_asterisk_configs
 from runtime.crypto import sanitize_for_log
 from runtime.hmac_auth import verify_sync_auth
 from runtime.replica_store import ReplicaStore, get_replica_store
@@ -58,17 +60,67 @@ class SyncRouteHandler:
             or "voice-agent-hmac-shared-secret-2026"
         ).strip()
 
-    async def _verify_and_read(self, request: web.Request) -> Tuple[Optional[bytes], Optional[web.Response]]:
+    def _head_credentials(self) -> Dict[str, Dict[str, Any]]:
+        """Optional per-head credentials map: {api_key: {hmac_secret, allowed_tenants, head_id}}."""
+        creds: Dict[str, Dict[str, Any]] = {}
+        raw_env = os.getenv("SYNC_HEAD_CREDENTIALS", "").strip()
+        if raw_env:
+            try:
+                parsed = json.loads(raw_env)
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        if isinstance(v, dict):
+                            creds[str(k).strip()] = v
+            except Exception as exc:
+                logger.warning("[SYNC] Invalid SYNC_HEAD_CREDENTIALS JSON: %s", exc)
+        plat = self.store.get_platform_config() or {}
+        plat_creds = plat.get("head_credentials")
+        if isinstance(plat_creds, dict):
+            for k, v in plat_creds.items():
+                if isinstance(v, dict):
+                    creds[str(k).strip()] = v
+        return creds
+
+    async def _verify_and_read(
+        self,
+        request: web.Request,
+        tenant_key: Optional[str] = None,
+    ) -> Tuple[Optional[bytes], Optional[web.Response]]:
         raw = await request.read()
+        provided_key = request.headers.get("X-Service-Api-Key", "").strip()
+        head_creds = self._head_credentials()
+
+        expected_key = self._outbound_api_key()
+        hmac_secret = self._hmac_secret()
+        allowed_tenants: Optional[list[str]] = None
+
+        if head_creds and provided_key in head_creds:
+            entry = head_creds[provided_key]
+            expected_key = provided_key
+            hmac_secret = str(entry.get("hmac_secret") or hmac_secret).strip()
+            raw_allowed = entry.get("allowed_tenants")
+            if isinstance(raw_allowed, list):
+                allowed_tenants = [str(p).strip().lower() for p in raw_allowed if str(p).strip()]
+
         ok, code, msg = verify_sync_auth(
             request.headers,
             raw,
-            expected_api_key=self._outbound_api_key(),
-            hmac_secret=self._hmac_secret(),
+            expected_api_key=expected_key,
+            hmac_secret=hmac_secret,
         )
         if not ok:
             logger.warning("[SYNC_AUTH_REJECTED] path=%s reason=%s", request.path, code)
             return None, _err(403, code, msg)
+
+        if tenant_key and allowed_tenants is not None:
+            t_norm = tenant_key.strip().lower()
+            if not any(fnmatch.fnmatchcase(t_norm, pat) for pat in allowed_tenants):
+                logger.warning(
+                    "[SYNC_TENANT_DENIED] path=%s tenant=%s allowed=%s",
+                    request.path, t_norm, allowed_tenants,
+                )
+                return None, _err(403, "TENANT_ACCESS_DENIED", f"Head is not authorized for tenant '{t_norm}'")
+
         return raw, None
 
     def _check_idempotency(self, request: web.Request) -> Tuple[str, Optional[web.Response]]:
@@ -114,23 +166,38 @@ class SyncRouteHandler:
             return _err(400, "INVALID_PAYLOAD", "Malformed JSON body")
 
         version = self.store.upsert_platform_config(payload)
-        logger.info("[SYNC] Platform config v%s synced: %s", version, json.dumps(sanitize_for_log(payload))[:240])
+        sync_asterisk_configs(self.store)
+        if self.asterisk_server and hasattr(self.asterisk_server, "reload_ari_config"):
+            self.asterisk_server.reload_ari_config()
+        ast_cfg = payload.get("asterisk_server") if isinstance(payload.get("asterisk_server"), dict) else {}
+        logger.info(
+            "[SYNC] Platform config v%s synced: %s",
+            version,
+            json.dumps(sanitize_for_log(payload))[:240],
+        )
+        if ast_cfg:
+            logger.info(
+                "[SYNC] Asterisk Server config v%s: %s",
+                version,
+                json.dumps(sanitize_for_log(ast_cfg)),
+            )
         return self._reply_and_cache(idemp, 200, {"status": "SYNCED", "version": version})
 
     async def sync_organization(self, request: web.Request) -> web.Response:
-        raw, err_resp = await self._verify_and_read(request)
+        tenant_key = request.match_info["tenantKey"].strip().lower()
+        raw, err_resp = await self._verify_and_read(request, tenant_key=tenant_key)
         if err_resp is not None or raw is None:
             return err_resp  # type: ignore[return-value]
         idemp, cached = self._check_idempotency(request)
         if cached is not None:
             return cached
-        tenant_key = request.match_info["tenantKey"].strip().lower()
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
             return _err(400, "INVALID_PAYLOAD", "Malformed JSON body")
 
         self.store.upsert_organization(tenant_key, payload)
+        sync_asterisk_configs(self.store)
         logger.info(
             "[SYNC] Organization '%s' synced (status=%s, phones=%s, goals=%d, actions=%d, tools=%d)",
             tenant_key,
@@ -151,26 +218,27 @@ class SyncRouteHandler:
         )
 
     async def delete_organization(self, request: web.Request) -> web.Response:
-        _, err_resp = await self._verify_and_read(request)
+        tenant_key = request.match_info["tenantKey"].strip().lower()
+        _, err_resp = await self._verify_and_read(request, tenant_key=tenant_key)
         if err_resp is not None:
             return err_resp
         idemp, cached = self._check_idempotency(request)
         if cached is not None:
             return cached
-        tenant_key = request.match_info["tenantKey"].strip().lower()
         self.store.delete_organization(tenant_key)
         cleared = self.vector_store.delete_tenant(tenant_key)
+        sync_asterisk_configs(self.store)
         logger.info("[SYNC] Purged organization '%s' (cleared_chunks=%d)", tenant_key, cleared)
         return self._reply_and_cache(idemp, 200, {"status": "PURGED", "tenant_key": tenant_key})
 
     async def patch_credits(self, request: web.Request) -> web.Response:
-        raw, err_resp = await self._verify_and_read(request)
+        tenant_key = request.match_info["tenantKey"].strip().lower()
+        raw, err_resp = await self._verify_and_read(request, tenant_key=tenant_key)
         if err_resp is not None or raw is None:
             return err_resp  # type: ignore[return-value]
         idemp, cached = self._check_idempotency(request)
         if cached is not None:
             return cached
-        tenant_key = request.match_info["tenantKey"].strip().lower()
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
@@ -194,14 +262,14 @@ class SyncRouteHandler:
         )
 
     async def upsert_document(self, request: web.Request) -> web.Response:
-        raw, err_resp = await self._verify_and_read(request)
+        tenant_key = request.match_info["tenantKey"].strip().lower()
+        doc_id = request.match_info["docId"].strip()
+        raw, err_resp = await self._verify_and_read(request, tenant_key=tenant_key)
         if err_resp is not None or raw is None:
             return err_resp  # type: ignore[return-value]
         idemp, cached = self._check_idempotency(request)
         if cached is not None:
             return cached
-        tenant_key = request.match_info["tenantKey"].strip().lower()
-        doc_id = request.match_info["docId"].strip()
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
@@ -223,14 +291,14 @@ class SyncRouteHandler:
         )
 
     async def delete_document(self, request: web.Request) -> web.Response:
-        _, err_resp = await self._verify_and_read(request)
+        tenant_key = request.match_info["tenantKey"].strip().lower()
+        doc_id = request.match_info["docId"].strip()
+        _, err_resp = await self._verify_and_read(request, tenant_key=tenant_key)
         if err_resp is not None:
             return err_resp
         idemp, cached = self._check_idempotency(request)
         if cached is not None:
             return cached
-        tenant_key = request.match_info["tenantKey"].strip().lower()
-        doc_id = request.match_info["docId"].strip()
         deleted_chunks = self.vector_store.delete_document(tenant_key, doc_id)
         logger.info("[SYNC] Deleted doc=%s tenant=%s chunks=%d", doc_id, tenant_key, deleted_chunks)
         return self._reply_and_cache(
@@ -240,13 +308,13 @@ class SyncRouteHandler:
         )
 
     async def reindex_tenant(self, request: web.Request) -> web.Response:
-        raw, err_resp = await self._verify_and_read(request)
+        tenant_key = request.match_info["tenantKey"].strip().lower()
+        raw, err_resp = await self._verify_and_read(request, tenant_key=tenant_key)
         if err_resp is not None or raw is None:
             return err_resp  # type: ignore[return-value]
         idemp, cached = self._check_idempotency(request)
         if cached is not None:
             return cached
-        tenant_key = request.match_info["tenantKey"].strip().lower()
         cleared = self.vector_store.reindex_tenant(tenant_key)
         logger.info("[SYNC] Reindex prepared for tenant=%s cleared_chunks=%d", tenant_key, cleared)
         return self._reply_and_cache(idemp, 202, {"status": "REINDEX_READY", "cleared_chunks": cleared})

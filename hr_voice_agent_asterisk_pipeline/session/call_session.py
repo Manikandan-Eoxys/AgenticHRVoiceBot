@@ -44,13 +44,13 @@ class CallSession:
 
     Fields
     ------
-    room_name           : LiveKit room identifier for this call
-    verified_employee_id: Employee ID confirmed and locked in identity gate
-    verified_employee_name: Caller's full name (from DB at lock time)
-    call_type           : 'inbound' | 'leave_verification' | 'scheduled_reminder'
+    room_name           : Session room identifier for this call
+    verified_caller_id  : Caller ID confirmed and locked in identity gate
+    verified_caller_name: Caller's full name (at lock time)
+    call_type           : 'inbound' | 'outbound' | 'assistant'
     started_at          : Epoch seconds when call started
     coordinator_connected: True once transfer_to_coordinator succeeds
-    recording_egress_id : Egress ID if a LiveKit cloud recording is running
+    recording_egress_id : Egress ID if a recording is running
     dtmf_buffer         : Digits collected via keypad so far (cleared after use)
     last_intent         : Most recent goal that was active (for logging/audit)
     context_vars        : Free-form dict for goal services to stash turn-level state
@@ -61,8 +61,8 @@ class CallSession:
     started_at: float = field(default_factory=time.time)
 
     # Identity gate
-    verified_employee_id: Optional[str] = None
-    verified_employee_name: Optional[str] = None
+    verified_caller_id: Optional[str] = None
+    verified_caller_name: Optional[str] = None
     _identity_locked_at: float = 0.0
 
     # Transfer / recording state
@@ -84,49 +84,47 @@ class CallSession:
 
     @property
     def is_verified(self) -> bool:
-        return self.verified_employee_id is not None
+        return self.verified_caller_id is not None
 
-    def lock_identity(self, employee_id: str, employee_name: str = "") -> None:
+    def lock_identity(self, caller_id: str, caller_name: str = "") -> None:
         """
-        Locks this call session to a verified employee.
-        Must be called by IdentityVerificationService after caller confirms.
+        Locks this call session to a verified caller.
         """
-        self.verified_employee_id = str(employee_id).strip()
-        self.verified_employee_name = employee_name
+        self.verified_caller_id = str(caller_id).strip()
+        self.verified_caller_name = caller_name
         self._identity_locked_at = time.time()
         logger.info(
-            f"🔐 [CallSession] Identity locked: emp_id={employee_id} "
-            f"name='{employee_name}' room='{self.room_name}'"
+            f"🔐 [CallSession] Identity locked: caller_id={caller_id} "
+            f"name='{caller_name}' room='{self.room_name}'"
         )
 
     def unlock_identity(self) -> None:
         """Clears identity lock (caller denied readback — allow retry)."""
-        prev = self.verified_employee_id
-        self.verified_employee_id = None
-        self.verified_employee_name = None
+        prev = self.verified_caller_id
+        self.verified_caller_id = None
+        self.verified_caller_name = None
         self._identity_locked_at = 0.0
         logger.info(f"🔓 [CallSession] Identity unlocked (was {prev}).")
 
-    def require_verified(self, employee_id: str) -> None:
+    def require_verified(self, caller_id: str) -> None:
         """
-        Security gate called by every data-access tool.
+        Security gate called by data-access tools.
 
         Raises:
             IdentityNotVerifiedError  — no identity locked yet on this call
-            IdentityMismatchError     — request is for a different employee
+            IdentityMismatchError     — request is for a different caller
         """
-        if self.verified_employee_id is None:
+        if self.verified_caller_id is None:
             raise IdentityNotVerifiedError(
-                "No employee has been verified on this call. "
-                "Ask the caller for their 4-digit employee ID and call "
-                "get_employee_by_id → confirm_employee_identity first."
+                "No caller has been verified on this call. "
+                "Verify the caller's identity first."
             )
-        requested = str(employee_id).strip().lstrip("0") or employee_id
-        verified = self.verified_employee_id.lstrip("0") or self.verified_employee_id
+        requested = str(caller_id).strip().lstrip("0") or caller_id
+        verified = self.verified_caller_id.lstrip("0") or self.verified_caller_id
         if requested != verified:
             raise IdentityMismatchError(
-                f"This call is verified for employee {self.verified_employee_id} only. "
-                f"Cannot access data for employee {employee_id}."
+                f"This call is verified for caller {self.verified_caller_id} only. "
+                f"Cannot access data for caller {caller_id}."
             )
 
     # ------------------------------------------------------------------ #
@@ -159,8 +157,8 @@ class CallSession:
         return {
             "room": self.room_name,
             "call_type": self.call_type,
-            "verified_emp_id": self.verified_employee_id,
-            "verified_emp_name": self.verified_employee_name,
+            "verified_caller_id": self.verified_caller_id,
+            "verified_caller_name": self.verified_caller_name,
             "coordinator_connected": self.coordinator_connected,
             "last_intent": self.last_intent,
             "duration_s": round(self.duration_seconds, 1),
@@ -169,6 +167,6 @@ class CallSession:
     def __repr__(self) -> str:
         return (
             f"<CallSession room={self.room_name!r} "
-            f"emp={self.verified_employee_id} "
+            f"caller={self.verified_caller_id} "
             f"verified={self.is_verified}>"
         )

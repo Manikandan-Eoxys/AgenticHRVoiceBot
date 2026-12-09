@@ -1,7 +1,8 @@
 {
   "extraPaths": [
     "hr_voice_agent_asterisk_pipeline",
-    "hr_voice_agent_livekit_pipeline"
+    "hr_voice_agent_livekit_pipeline",
+    "agent_builder/backend"
   ],
   "venvPath": ".",
   "venv": ".venv",

@@ -102,44 +102,30 @@ class ToolSanitizer:
 # ==============================================================================
 
 class ToolPermissionTier(str, Enum):
-    PUBLIC = "public"            # Can run pre-authentication (e.g. verify_employee, end_call)
+    PUBLIC = "public"            # Can run pre-authentication (e.g. verify_identity, end_call)
     READ_ONLY = "read_only"      # Requires auth, cannot alter DB/state (e.g. get_balance)
-    MUTATION = "mutation"        # High-impact state change (e.g. apply_leave, cancel_leave, DB write)
+    MUTATION = "mutation"        # High-impact state change (requires verified caller)
 
 
 class PermissionGuard:
     """
     Validates least-privilege constraints before executing tools:
     - Authentication gate: Ensures sensitive tools cannot run for unverified callers.
-    - Identity scoping: Ensures employees can only query or mutate their own records.
+    - Identity scoping: Ensures callers can only query or mutate their own records.
     """
 
-    # Tools that can execute without prior authentication (identity discovery & public policies)
+    # Tools that can execute without prior authentication
     PUBLIC_TOOLS: Set[str] = {
-        "get_employee_by_id",
-        "confirm_employee_identity",
-        "verify_employee",
-        "verify_employee_identity",
-        "collect_employee_id_via_keypad",
-        "list_department_employees",
+        "verify_identity",
+        "verify_caller",
+        "confirm_identity",
+        "collect_id_via_keypad",
         "transfer_to_coordinator",
         "end_call",
-        "get_hr_policy",
-        "get_holiday_calendar",
-        "get_company_calendar",
-        "get_general_policy",
     }
 
-    # Tools that mutate state or apply changes (require auth + parameter validation)
-    MUTATION_TOOLS: Set[str] = {
-        "submit_leave_application",
-        "cancel_leave_application",
-        "apply_leave",
-        "regularize_attendance",
-        "apply_wfh_request",
-        "submit_grievance_ticket",
-        "acknowledge_reminder",
-    }
+    # Tools that mutate state or apply changes (configured/extended dynamically per tenant)
+    MUTATION_TOOLS: Set[str] = set()
 
     @classmethod
     def get_tier(cls, tool_name: str) -> ToolPermissionTier:
@@ -153,7 +139,7 @@ class PermissionGuard:
     def check_permission(
         cls,
         tool_name: str,
-        caller_employee_id: Optional[str],
+        caller_id: Optional[str],
         tool_args: Dict[str, Any],
     ) -> Tuple[bool, Optional[str]]:
         """
@@ -166,28 +152,29 @@ class PermissionGuard:
             return True, None
 
         # Authenticated tiers require a verified caller identity
-        if not caller_employee_id:
+        if not caller_id:
             logger.warning(
                 f"⛔ [Permission Denied] Blocked unauthenticated execution of '{tool_name}' (Tier: {tier.value})."
             )
             return (
                 False,
-                f"Access denied: Identity verification is required before calling '{tool_name}'. Please verify the employee's ID first.",
+                f"Access denied: Identity verification is required before calling '{tool_name}'. Please verify the caller's ID first.",
             )
 
-        # Scoping check: If the tool specifies an 'employee_id' parameter, it MUST match verified caller
-        target_emp_id = (
-            tool_args.get("employee_id")
-            or tool_args.get("emp_id")
-            or tool_args.get("employeeId")
+        # Scoping check: If the tool specifies a caller/customer ID parameter, it MUST match verified caller
+        target_id = (
+            tool_args.get("customer_id")
+            or tool_args.get("caller_id")
+            or tool_args.get("customerId")
+            or tool_args.get("callerId")
         )
-        if target_emp_id and str(target_emp_id).strip().upper() != str(caller_employee_id).strip().upper():
+        if target_id and str(target_id).strip().upper() != caller_id.strip().upper():
             logger.warning(
-                f"⛔ [Least-Privilege Violation] Caller '{caller_employee_id}' tried to execute '{tool_name}' on behalf of '{target_emp_id}'."
+                f"⛔ [Least-Privilege Violation] Caller '{caller_id}' tried to execute '{tool_name}' on behalf of '{target_id}'."
             )
             return (
                 False,
-                f"Access denied: Least-privilege violation. You can only access records for verified employee {caller_employee_id}.",
+                f"Access denied: Least-privilege violation. You can only access records for verified caller {caller_id}.",
             )
 
         return True, None
@@ -294,12 +281,13 @@ class ToolExecutionGuardrail:
         tool_callable: Callable,
         tool_name: str,
         tool_args: Dict[str, Any],
-        caller_employee_id: Optional[str] = None,
+        caller_id: Optional[str] = None,
         context: Any = None,
         timeout_seconds: Optional[float] = None,
+        skip_permission_guard: bool = False,
     ) -> Dict[str, Any]:
         """
-        Executes the tool wrapped with all 4 security & reliability guardrails.
+        Executes the tool wrapped with security & reliability guardrails.
         Returns a standardized dictionary envelope:
         {
             "success": bool,
@@ -309,7 +297,7 @@ class ToolExecutionGuardrail:
             "message": str
         }
         """
-        if tool_name == "collect_employee_id_via_keypad":
+        if tool_name == "collect_id_via_keypad":
             timeout = timeout_seconds or 26.0
         else:
             timeout = timeout_seconds or self.default_timeout
@@ -328,16 +316,17 @@ class ToolExecutionGuardrail:
             }
 
         # ── 2. Check Least-Privilege & Authentication Guardrails ─────────────
-        allowed, perm_error = PermissionGuard.check_permission(
-            tool_name=tool_name,
-            caller_employee_id=caller_employee_id,
-            tool_args=tool_args,
-        )
-        if not allowed:
-            return {
-                "success": False,
-                "status": "error",
-                "error_code": "PERMISSION_DENIED",
+        if not skip_permission_guard:
+            allowed, perm_error = PermissionGuard.check_permission(
+                tool_name=tool_name,
+                caller_id=caller_id,
+                tool_args=tool_args,
+            )
+            if not allowed:
+                return {
+                    "success": False,
+                    "status": "error",
+                    "error_code": "PERMISSION_DENIED",
                 "message": perm_error or "Permission denied.",
             }
 

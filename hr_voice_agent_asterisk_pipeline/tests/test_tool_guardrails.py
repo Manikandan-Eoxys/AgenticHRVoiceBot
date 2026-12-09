@@ -66,22 +66,22 @@ def test_tool_poisoning_output_truncation():
 # ==============================================================================
 
 def test_unauthenticated_caller_blocked_from_mutation():
-    # Attempting to submit leave without being verified
+    # Attempting to call an authenticated tool without being verified
     allowed, err = PermissionGuard.check_permission(
-        tool_name="submit_leave_application",
-        caller_employee_id=None,
-        tool_args={"leave_type": "Sick", "days": 1},
+        tool_name="update_account_settings",
+        caller_id=None,
+        tool_args={"setting": "notifications"},
     )
     assert not allowed
     assert "Identity verification is required" in err
 
 
 def test_unauthenticated_caller_allowed_public_tools():
-    for public_fn in ["get_employee_by_id", "confirm_employee_identity", "verify_employee", "collect_employee_id_via_keypad"]:
+    for public_fn in ["verify_identity", "confirm_identity", "verify_caller", "collect_id_via_keypad"]:
         allowed, err = PermissionGuard.check_permission(
             tool_name=public_fn,
-            caller_employee_id=None,
-            tool_args={"employee_id": "1005"},
+            caller_id=None,
+            tool_args={"customer_id": "1005"},
         )
         assert allowed, f"{public_fn} should be allowed pre-auth"
         assert err is None
@@ -100,11 +100,11 @@ def test_clean_tts_text_strips_markdown():
 
 
 def test_authenticated_caller_scoping_violation():
-    # Verified caller is EMP101, but attempts to query or alter EMP999
+    # Verified caller is CUST101, but attempts to query or alter CUST999
     allowed, err = PermissionGuard.check_permission(
-        tool_name="get_leave_balance",
-        caller_employee_id="EMP101",
-        tool_args={"employee_id": "EMP999"},
+        tool_name="get_account_balance",
+        caller_id="CUST101",
+        tool_args={"customer_id": "CUST999"},
     )
     assert not allowed
     assert "Least-privilege violation" in err
@@ -112,9 +112,9 @@ def test_authenticated_caller_scoping_violation():
 
 def test_authenticated_caller_valid_scope():
     allowed, err = PermissionGuard.check_permission(
-        tool_name="get_leave_balance",
-        caller_employee_id="EMP101",
-        tool_args={"employee_id": "EMP101"},
+        tool_name="get_account_balance",
+        caller_id="CUST101",
+        tool_args={"customer_id": "CUST101"},
     )
     assert allowed
     assert err is None
@@ -156,7 +156,7 @@ async def test_tool_guardrail_timeout_and_circuit_breaker():
         tool_callable=slow_mock_tool,
         tool_name="slow_service",
         tool_args={},
-        caller_employee_id="EMP101",
+        caller_id="CUST101",
     )
     assert not res["success"]
     assert res["error_code"] == "TIMEOUT"
@@ -172,9 +172,9 @@ async def test_tool_guardrail_clean_success():
 
     res = await runner.execute_tool(
         tool_callable=normal_tool,
-        tool_name="verify_employee",
+        tool_name="verify_identity",
         tool_args={"leave_type": "Casual"},
-        caller_employee_id=None,
+        caller_id=None,
     )
     assert res["success"]
     assert res["status"] == "ok"

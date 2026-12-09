@@ -211,3 +211,24 @@ class BuilderLoginController:
 
 # Module-level singleton for convenience
 login_controller = BuilderLoginController()
+
+
+async def login(username: str, password: str) -> dict:
+    """Async helper delegating to `login_controller.authenticate` for `auth_router.py`."""
+    token = login_controller.authenticate(username, password)
+    if not token:
+        return {"success": False, "message": "Invalid credentials."}
+    return {
+        "success": True,
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in_hours": _JWT_EXPIRE_HOURS,
+    }
+
+
+async def verify_token(token: str) -> dict:
+    """Async helper delegating to `_verify_token` for `auth_router.py`."""
+    payload = _verify_token(token)
+    if not payload or payload.get("role") != "builder_admin":
+        return {"valid": False}
+    return {"valid": True, "payload": payload}

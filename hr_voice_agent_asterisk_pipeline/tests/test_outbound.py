@@ -104,10 +104,8 @@ def test_dial_rejects_unsafe_requests(monkeypatch):
             await dialer.dial("+14155550123")                       # country not allowed
         assert e.value.status == 403
         with pytest.raises(OutboundError) as e:
-            await dialer.dial("+918925355704", "leave_verification")  # needs employeeId
+            await dialer.dial("")                                    # empty number rejected
         assert e.value.status == 400
-        with pytest.raises(OutboundError):
-            await dialer.dial("+918925355704", "not_a_type")
         monkeypatch.setattr("security.call_blocklist.is_number_blocked", lambda n: True)
         with pytest.raises(OutboundError) as e:
             await dialer.dial("+918925355704")

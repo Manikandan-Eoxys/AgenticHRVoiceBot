@@ -112,8 +112,10 @@ def evaluate_call_gate(
     org: Dict[str, Any],
     caller_handle: str,
     now_utc: Optional[datetime.datetime] = None,
+    active_tenant_calls: int = 0,
+    active_caller_calls: int = 0,
 ) -> Tuple[bool, str, str]:
-    """Check status, blocklist, credits, and business hours for a tenant call."""
+    """Check status, blocklist, concurrency, credits, and business hours for a tenant call."""
     status = str(org.get("status") or "ACTIVE").upper()
     if status != "ACTIVE":
         return False, "TENANT_INACTIVE", "Support for this organization is currently paused."
@@ -123,6 +125,20 @@ def evaluate_call_gate(
     norm_caller = normalize_phone_e164(caller_handle)
     if (caller_handle or "").strip().lower() in blocked or (norm_caller and norm_caller.lower() in blocked):
         return False, "CALLER_BLOCKED", "This caller is blocked."
+
+    try:
+        max_concurrent = int(telephony.get("max_concurrent_calls") or 0)
+    except (TypeError, ValueError):
+        max_concurrent = 0
+    if max_concurrent > 0 and active_tenant_calls >= max_concurrent:
+        return False, "CONCURRENCY_LIMIT_REACHED", "All agent lines for this organization are currently busy."
+
+    try:
+        max_per_caller = int(telephony.get("max_calls_per_caller") or 0)
+    except (TypeError, ValueError):
+        max_per_caller = 0
+    if max_per_caller > 0 and active_caller_calls >= max_per_caller:
+        return False, "CALLER_CONCURRENCY_LIMIT_REACHED", "You already have an active call in progress."
 
     credits = org.get("credits") or {}
     avail = float(credits.get("available_minutes") or 0.0)

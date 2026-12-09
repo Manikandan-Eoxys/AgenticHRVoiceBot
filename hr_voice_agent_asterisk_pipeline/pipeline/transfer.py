@@ -110,7 +110,8 @@ class TransferManager:
             logger.warning("🔀 [Transfer] a transfer is already active for %s", caller_channel_id)
             return False
 
-        timeout = int(os.environ.get("COORDINATOR_DIAL_TIMEOUT_SECONDS", "30"))
+        _tele_cfg = (getattr(session, "_runtime", None) and session._runtime.org.get("telephony_config")) or {}
+        timeout = int(_tele_cfg.get("coordinator_dial_timeout_seconds") or os.environ.get("COORDINATOR_DIAL_TIMEOUT_SECONDS", "30"))
 
         # ── 1. WebCall (Browser WebRTC) Transfer ──────────────────────────────
         if web is not None:
@@ -128,7 +129,8 @@ class TransferManager:
         rec = {"caller": caller_id, "bridge": bridge_id, "ext": ext_id, "to": "+" + digits, "web": None,
                "future": asyncio.get_running_loop().create_future(), "state": "dialing"}
         self.pending[coord_id] = rec                      # registered BEFORE originate: never miss the first event
-        name = os.environ.get("OUTBOUND_CALLER_NAME", "HR Voicebot").strip() or "HR Voicebot"
+        _tele_cfg = (getattr(session, "_runtime", None) and session._runtime.org.get("telephony_config")) or {}
+        name = str(_tele_cfg.get("caller_display_name") or os.environ.get("OUTBOUND_CALLER_NAME") or "Voicebot").strip() or "Voicebot"
         params = {
             "endpoint": f"PJSIP/{('+' if s.dial_plus else '') + digits}@{s.trunk_endpoint}",
             "app": ARI_APP_NAME, "appArgs": f"transfer,{caller_id}",

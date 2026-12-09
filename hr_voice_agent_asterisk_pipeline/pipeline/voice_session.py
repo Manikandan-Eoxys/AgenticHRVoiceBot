@@ -8,7 +8,7 @@ Manages full lifecycle of one live phone call:
   - Deepgram streaming STT + VAD barge-in detection
   - Streaming TTS with sentence pipelining
   - VoiceController 12-state FSM transitions & GlobalMonitor telemetry
-  - Domain Goal execution (g01-g13), Employee Verification, DTMF fallback
+  - Domain Goal execution, Caller Verification, DTMF fallback
   - External RAG retrieval + latency filler audio
   - Fallback LLM / local Ollama chat stream
   - Local call recording & clean session teardown
@@ -204,24 +204,33 @@ class InBandDtmfDetector8k:
 
 
 class AsteriskDtmfCollector:
-    """Buffers DTMF digits and triggers completion on 4-digit employee IDs."""
+    """Buffers DTMF digits and triggers completion on N-digit IDs."""
 
-    def __init__(self, on_id_complete: Optional[Callable[[str], Any]] = None):
+    def __init__(
+        self,
+        on_id_complete: Optional[Callable[[str], Any]] = None,
+        digit_length: int = 4,
+        enabled: bool = True,
+    ):
         self.buffer: list[str] = []
         self.on_id_complete = on_id_complete
+        self.digit_length = max(1, int(digit_length or 4))
+        self.enabled = enabled
         self._completion_event = asyncio.Event()
         self._collected_id: Optional[str] = None
 
     def on_digit(self, digit: str) -> None:
+        if not self.enabled:
+            return
         if digit in "0123456789":
             self.buffer.append(digit)
             logger.info(f"🔢 [DTMF Collector] Digit '{digit}' recorded. Buffer: {''.join(self.buffer)}")
-            if len(self.buffer) == 4:
-                emp_id = "".join(self.buffer)
-                self._collected_id = emp_id
+            if len(self.buffer) == self.digit_length:
+                collected = "".join(self.buffer)
+                self._collected_id = collected
                 self._completion_event.set()
                 if self.on_id_complete:
-                    res = self.on_id_complete(emp_id)
+                    res = self.on_id_complete(collected)
                     if asyncio.iscoroutine(res):
                         asyncio.create_task(res)
         elif digit == "*":
@@ -229,8 +238,10 @@ class AsteriskDtmfCollector:
             logger.info("🔢 [DTMF Collector] Buffer cleared via '*'")
 
     async def wait_for_id(self, timeout: float = 25.0) -> Optional[str]:
-        """Awaits collection of 4-digit employee ID from keypad."""
-        if len(self.buffer) == 4:
+        """Awaits collection of N-digit ID from keypad."""
+        if not self.enabled:
+            return None
+        if len(self.buffer) == self.digit_length:
             return "".join(self.buffer)
         self._completion_event.clear()
         try:
@@ -277,17 +288,17 @@ class AsteriskVoiceSession(BaseTelephonySession):
         self.transfer_handler = transfer_handler          # async (target) -> bool, supplied by AsteriskServer
         self.transferred = False                          # True once the caller was handed to the coordinator
         self.call_type = call_type or "inbound"          # inbound | assistant | leave_verification | scheduled_reminder | policy_acknowledgement
-        self.call_metadata = dict(call_metadata or {})    # outbound: employee_id, employee_name, reminder_prompt, to_number
+        self.call_metadata = dict(call_metadata or {})    # outbound: caller_id, caller_name, reminder_prompt, to_number
 
         self.room_name = f"ast-{self.call_uuid[:8]}"
         self.running = True
         self.agent_state = "initializing"
 
         # Session attributes required by tools & helpers
-        self.verified_employee_id: Optional[str] = None
-        self.verified_employee_name: Optional[str] = None
-        self._candidate_employee_id: Optional[str] = None
-        self._candidate_employee_name: Optional[str] = None
+        self.verified_caller_id: Optional[str] = None
+        self.verified_caller_name: Optional[str] = None
+        self._candidate_caller_id: Optional[str] = None
+        self._candidate_caller_name: Optional[str] = None
         self.coordinator_connected: bool = False
         self.is_transferring: bool = False
         self.call_session = CallSession(room_name=self.room_name, call_type=self.call_type)
@@ -400,7 +411,28 @@ class AsteriskVoiceSession(BaseTelephonySession):
             )
         self.stt: Optional[Any] = None
         self.dtmf_detector = InBandDtmfDetector8k(sample_rate=self.sample_rate)
-        self.dtmf_collector = AsteriskDtmfCollector(on_id_complete=self._on_dtmf_id_collected)
+        _telephony_cfg = (self._runtime.org.get("telephony_config") or {}) if self._runtime else {}
+        _dtmf_enabled = bool(_telephony_cfg.get("dtmf_fallback_enabled", True))
+        try:
+            _dtmf_len = int(_telephony_cfg.get("dtmf_digit_length") or 4)
+        except (TypeError, ValueError):
+            _dtmf_len = 4
+        self._dtmf_label = str(
+            _telephony_cfg.get("dtmf_label") or "reference ID"
+        ).strip()
+        self._dtmf_ack_template = str(
+            _telephony_cfg.get("dtmf_ack_message")
+            or "Thank you, I received {label} {code}. Let me verify your details."
+        )
+        self._dtmf_turn_template = str(
+            _telephony_cfg.get("dtmf_turn_template")
+            or "My {label} is {code}"
+        )
+        self.dtmf_collector = AsteriskDtmfCollector(
+            on_id_complete=self._on_dtmf_id_collected,
+            digit_length=_dtmf_len,
+            enabled=_dtmf_enabled,
+        )
         self._turn_lock = asyncio.Lock()
         self._current_turn_task: Optional[asyncio.Task] = None
 
@@ -430,7 +462,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
         else:
             self.all_tools = self.voice_controller.session_all_tools()
         self.active_tools = self.all_tools
-        self.verified_employee_id: Optional[str] = None
+        self.verified_caller_id: Optional[str] = None
 
         # Call-specific isolated context
         from session.context import CallContext
@@ -841,12 +873,13 @@ class AsteriskVoiceSession(BaseTelephonySession):
             self.interrupt()
         self.dtmf_collector.on_digit(digit)
 
-    async def _on_dtmf_id_collected(self, emp_id: str) -> None:
-        """Handles 4 digits collected from phone keypad."""
-        logger.info(f"🔐 [DTMF Keypad] 4-digit employee ID entered: {emp_id}")
-        self.say(f"Thank you, I received employee ID {emp_id}. Let me verify your details.", allow_interruptions=False)
-        # Execute turn with synthesized text
-        await self._process_user_turn(f"My employee ID is {emp_id}")
+    async def _on_dtmf_id_collected(self, collected_code: str) -> None:
+        """Handles N digits collected from phone keypad using tenant-configured label/prompts."""
+        logger.info(f"🔐 [DTMF Keypad] {self._dtmf_label} entered: {collected_code}")
+        ack = self._dtmf_ack_template.format(label=self._dtmf_label, code=collected_code)
+        turn_text = self._dtmf_turn_template.format(label=self._dtmf_label, code=collected_code)
+        self.say(ack, allow_interruptions=False)
+        await self._process_user_turn(turn_text)
 
     async def _inbound_audio_loop(self) -> None:
         """Reads PCM audio frames from Asterisk AudioSocket TCP stream."""
@@ -1198,18 +1231,33 @@ class AsteriskVoiceSession(BaseTelephonySession):
                         try:
                             tool_timeout = 12.0 if self._runtime is not None else 3.5
                             if fn_name == "transfer_to_coordinator":
-                                tool_timeout = float(os.environ.get("COORDINATOR_DIAL_TIMEOUT_SECONDS", "30")) + 25.0
+                                _tele_cfg = (self._runtime.org.get("telephony_config") or {}) if self._runtime else {}
+                                _dial_timeout = _tele_cfg.get("coordinator_dial_timeout_seconds") or os.environ.get("COORDINATOR_DIAL_TIMEOUT_SECONDS", "30")
+                                tool_timeout = float(_dial_timeout) + 25.0
+                            _verified_id = (
+                                (self._runtime.state.customer_id if self._runtime else None)
+                                or self.verified_caller_id
+                            )
+                            if self._runtime is not None and not _verified_id:
+                                _verified_id = self._runtime.state.caller_handle or "tenant_caller"
                             exec_result = await default_tool_guardrail.execute_tool(
                                 tool_callable=tool_fn,
                                 tool_name=fn_name,
                                 tool_args=args,
-                                caller_employee_id=None,
+                                caller_id=_verified_id,
                                 context=self.run_ctx,
                                 timeout_seconds=tool_timeout,
+                                skip_permission_guard=(self._runtime is not None),
                             )
 
                             if exec_result["success"]:
                                 res_content = exec_result["data"]
+                                if fn_name in ("verify_identity", "verify_caller", "confirm_identity", "get_caller_by_id"):
+                                    _cid = args.get("customer_id") or args.get("caller_id") or args.get("id")
+                                    if _cid:
+                                        self.verified_caller_id = str(_cid).strip()
+                                        if self._runtime is not None and not self._runtime.state.customer_id:
+                                            self._runtime.state.customer_id = self.verified_caller_id
                                 logger.info(f"✅ [Tool Result] {fn_name} -> {str(res_content)[:100]}")
 
                                 # Inject as user role instruction so the LLM immediately speaks the result to caller

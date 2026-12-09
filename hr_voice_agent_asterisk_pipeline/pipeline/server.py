@@ -50,6 +50,7 @@ from pipeline.transfer import TransferManager
 from pipeline.voice_session import AsteriskVoiceSession
 
 logger = logging.getLogger("asterisk.server")
+_INITIAL_ARI_URL = ARI_URL
 
 
 class AsteriskServer:
@@ -72,19 +73,80 @@ class AsteriskServer:
         self.external_channels: Dict[str, str] = {}                  # caller channel_id -> AudioSocket (externalMedia) channel id
         self.transfers = TransferManager(self)                       # coordinator hand-off (pipeline/transfer.py)
         self.http_session: Optional[aiohttp.ClientSession] = None
+        self._ari_ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._server: Optional[asyncio.Server] = None
         self.ari_connected: bool = False
         self._running = True
 
+    def _ari_config(self) -> Dict[str, str]:
+        """Resolve ARI settings from synced platform_config.asterisk_server, falling back to env."""
+        ast_cfg: Dict[str, Any] = {}
+        try:
+            from runtime.replica_store import get_replica_store
+            plat = get_replica_store().get_platform_config() or {}
+            raw = plat.get("asterisk_server")
+            if isinstance(raw, dict):
+                ast_cfg = raw
+        except Exception:
+            pass
+
+        if ARI_URL != _INITIAL_ARI_URL:
+            ari_url = ARI_URL.strip().rstrip("/")
+        else:
+            ari_url = str(ast_cfg.get("ari_url") or ARI_URL).strip().rstrip("/")
+        if ari_url.startswith("https://"):
+            default_ws = "wss://" + ari_url[len("https://"):] + "/events"
+        elif ari_url.startswith("http://"):
+            default_ws = "ws://" + ari_url[len("http://"):] + "/events"
+        else:
+            default_ws = ARI_WS_URL
+        ari_ws_url = str(ast_cfg.get("ari_ws_url") or (default_ws if ast_cfg.get("ari_url") else ARI_WS_URL)).strip()
+        ari_user = str(ast_cfg.get("ari_user") or ARI_USER).strip()
+        ari_password = str(ast_cfg.get("ari_password") or ARI_PASSWORD).strip()
+        ari_app = str(ast_cfg.get("ari_app_name") or ARI_APP_NAME).strip() or ARI_APP_NAME
+        return {
+            "url": ari_url,
+            "ws_url": ari_ws_url,
+            "user": ari_user,
+            "password": ari_password,
+            "app_name": ari_app,
+        }
+
+    def _ari_url(self) -> str:
+        return self._ari_config()["url"]
+
+    def _ari_app_name(self) -> str:
+        return self._ari_config()["app_name"]
+
+    def reload_ari_config(self) -> None:
+        """Refresh ARI credentials and force WebSocket reconnect after platform config sync."""
+        cfg = self._ari_config()
+        self.auth = aiohttp.BasicAuth(cfg["user"], cfg["password"])
+        ws = self._ari_ws
+        if ws is not None and not ws.closed:
+            try:
+                asyncio.ensure_future(ws.close())
+            except Exception:
+                pass
+        sess = self.http_session
+        if sess is not None and not sess.closed:
+            try:
+                asyncio.ensure_future(sess.close())
+            except Exception:
+                pass
+        logger.info("🔄 [ARI] Reloaded ARI config from platform sync (url=%s, app=%s)", cfg["url"], cfg["app_name"])
+
     async def _get_http_session(self) -> aiohttp.ClientSession:
         """Ensures an active aiohttp.ClientSession exists with ARI credentials."""
         if self.http_session is None or self.http_session.closed:
+            cfg = self._ari_config()
+            self.auth = aiohttp.BasicAuth(cfg["user"], cfg["password"])
             self.http_session = aiohttp.ClientSession(auth=self.auth)
         return self.http_session
 
     async def start(self) -> None:
         """Starts the AudioSocket TCP server and (optionally) ARI WebSocket listener."""
-        logger.info(f"🚀 Initializing Asterisk Telephony Daemon (App: {ARI_APP_NAME})...")
+        logger.info(f"🚀 Initializing Asterisk Telephony Daemon (App: {self._ari_app_name()})...")
         ari_enabled = os.getenv("ARI_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
 
         # Start Global Monitor FSM thread & background scheduler
@@ -117,15 +179,16 @@ class AsteriskServer:
 
     async def _ari_event_loop(self) -> None:
         """Connects to Asterisk ARI WebSocket and handles incoming call events."""
-        ws_url = f"{ARI_WS_URL}?app={ARI_APP_NAME}"
-
         while self._running:
+            cfg = self._ari_config()
+            ws_url = f"{cfg['ws_url']}?app={cfg['app_name']}"
             try:
                 http_session = await self._get_http_session()
                 logger.info(f"🔌 Connecting to Asterisk ARI WebSocket: {ws_url}")
                 async with http_session.ws_connect(ws_url) as ws:
+                    self._ari_ws = ws
                     self.ari_connected = True
-                    logger.info(f"✅ Connected to Asterisk ARI Stasis Application '{ARI_APP_NAME}'")
+                    logger.info(f"✅ Connected to Asterisk ARI Stasis Application '{cfg['app_name']}'")
                     async for msg in ws:
                         if not self._running:
                             break
@@ -140,6 +203,7 @@ class AsteriskServer:
             except Exception as e:
                 logger.warning(f"⚠️ ARI connection error: {e}. Retrying in 4 seconds...")
             finally:
+                self._ari_ws = None
                 self.ari_connected = False
             await asyncio.sleep(4)
 
@@ -167,6 +231,13 @@ class AsteriskServer:
                 outbound["status"] = "answered"
                 callee = outbound["to_number"]
                 logger.info(f"📞 [ARI] Outbound call answered by {callee} on channel {channel_id}")
+                if outbound.get("tenant_key"):
+                    self.sip_call_metadata[channel_id] = {
+                        "tenant_key": outbound["tenant_key"],
+                        "external_call_id": f"sip_{channel_id}",
+                        "caller_handle": callee,
+                        "channel_type": "TELEPHONE_CALL",
+                    }
                 self.channel_callers[channel_id] = callee
                 await self._setup_incoming_call(channel_id, callee, answer=False)
                 return
@@ -180,22 +251,37 @@ class AsteriskServer:
                 await self._hangup_channel(channel_id)
                 return
 
-            # Multi-tenant DID -> tenant_key resolution & gate check
+            # Multi-tenant DID / endpoint / SIP-header -> tenant_key resolution & gate check
             from runtime.replica_store import get_replica_store
             from runtime.call_hydrator import evaluate_call_gate
 
             store = get_replica_store()
-            tenant_key = store.resolve_tenant_by_did(dialed_exten)
+            tenant_key = await self._resolve_tenant_for_channel(
+                channel_id=channel_id,
+                channel_name=channel_name,
+                dialed_exten=dialed_exten,
+                event=event,
+                store=store,
+            )
             if tenant_key:
                 org = store.get_organization(tenant_key)
                 if org:
-                    allowed, reason, reject_msg = evaluate_call_gate(org, caller_num)
+                    active_tenant_calls, active_caller_calls = self._count_active_tenant_calls(
+                        tenant_key, caller_num
+                    )
+                    allowed, reason, reject_msg = evaluate_call_gate(
+                        org,
+                        caller_num,
+                        active_tenant_calls=active_tenant_calls,
+                        active_caller_calls=active_caller_calls,
+                    )
                     if not allowed and reason != "AFTER_HOURS_DISCONNECT":
                         logger.warning(
                             "🚫 [ARI Tenant Gate] Rejected channel %s (tenant=%s, reason=%s)",
                             channel_id, tenant_key, reason,
                         )
-                        await self._hangup_channel(channel_id, reason=reason)
+                        ari_reason = "busy" if reason in ("CONCURRENCY_LIMIT_REACHED", "CALLER_CONCURRENCY_LIMIT_REACHED") else ""
+                        await self._hangup_channel(channel_id, reason=reason, ari_reason=ari_reason)
                         return
                     sip_meta: Dict[str, Any] = {
                         "tenant_key": tenant_key,
@@ -250,7 +336,7 @@ class AsteriskServer:
 
             # 1. Answer channel (an outbound call is already answered when it enters Stasis)
             if answer:
-                ans_url = f"{ARI_URL}/channels/{channel_id}/answer"
+                ans_url = f"{self._ari_url()}/channels/{channel_id}/answer"
                 async with http_session.post(ans_url) as resp:
                     if resp.status not in (200, 204):
                         logger.error(f"Failed to answer channel {channel_id}: {resp.status}")
@@ -263,9 +349,9 @@ class AsteriskServer:
             self.pending_channels[channel_id] = call_uuid
 
             # 3. Create externalMedia channel in Asterisk pointing to Python AudioSocket TCP port
-            ext_url = f"{ARI_URL}/channels/externalMedia"
+            ext_url = f"{self._ari_url()}/channels/externalMedia"
             payload = {
-                "app": ARI_APP_NAME,
+                "app": self._ari_app_name(),
                 "external_host": f"{AST_BRIDGE_ADVERTISE_HOST}:{AST_BRIDGE_PORT}",
                 "format": "slin",  # 8000 Hz 16-bit linear PCM
                 "encapsulation": "audiosocket",
@@ -285,7 +371,7 @@ class AsteriskServer:
                 self.external_channels[channel_id] = ext_channel_id
 
             # 4. Create Mixing Bridge
-            bridge_url = f"{ARI_URL}/bridges"
+            bridge_url = f"{self._ari_url()}/bridges"
             bridge_payload = {"type": "mixing", "name": f"bridge_{call_uuid}"}
             async with http_session.post(bridge_url, json=bridge_payload) as resp:
                 if resp.status not in (200, 201):
@@ -297,7 +383,7 @@ class AsteriskServer:
                 self.active_bridges[channel_id] = bridge_id
 
             # 5. Add caller and externalMedia to bridge
-            add_url = f"{ARI_URL}/bridges/{bridge_id}/addChannel"
+            add_url = f"{self._ari_url()}/bridges/{bridge_id}/addChannel"
             params = {"channel": f"{channel_id},{ext_channel_id}"}
             async with http_session.post(add_url, params=params) as resp:
                 if resp.status in (200, 204):
@@ -401,7 +487,7 @@ class AsteriskServer:
         if bridge_id:
             try:
                 http_session = await self._get_http_session()
-                del_url = f"{ARI_URL}/bridges/{bridge_id}"
+                del_url = f"{self._ari_url()}/bridges/{bridge_id}"
                 async with http_session.delete(del_url) as resp:
                     logger.info(f"🧹 Destroyed ARI bridge {bridge_id}: {resp.status}")
             except Exception as e:
@@ -422,12 +508,71 @@ class AsteriskServer:
         return bool(channel_id) and (channel_id in self.active_sessions or channel_id in self.active_bridges
                                      or channel_id in t.pending or channel_id in t.by_coord or channel_id in t.active)
 
-    async def _hangup_channel(self, channel_id: str, reason: str = "") -> None:
+    async def _get_channel_var(self, channel_id: str, var_name: str) -> str:
+        try:
+            http_session = await self._get_http_session()
+            url = f"{self._ari_url()}/channels/{channel_id}/variable"
+            async with http_session.get(url, params={"variable": var_name}) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return str(data.get("value") or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    async def _resolve_tenant_for_channel(
+        self,
+        channel_id: str,
+        channel_name: str,
+        dialed_exten: str,
+        event: Dict[str, Any],
+        store: Any,
+    ) -> Optional[str]:
+        # 1. Stasis args (e.g. Stasis(hr_voicebot,hr-org))
+        args = event.get("args") or []
+        for arg in args:
+            val = str(arg or "").strip()
+            if val.startswith("tenant="):
+                val = val.split("=", 1)[1].strip()
+            if val and store.get_organization(val):
+                return val.lower()
+
+        # 2. DID lookup
+        tenant_key = store.resolve_tenant_by_did(dialed_exten)
+        if tenant_key:
+            return tenant_key
+
+        # 3. SIP Header (X-Tenant-Key) or channel variable (TENANT_KEY)
+        header_tenant = await self._get_channel_var(channel_id, "TENANT_KEY")
+        if not header_tenant:
+            header_tenant = await self._get_channel_var(channel_id, "PJSIP_HEADER(read,X-Tenant-Key)")
+
+        # 4. Endpoint / Extension / Header fallback
+        return store.resolve_tenant_by_endpoint_or_exten(
+            channel_name=channel_name,
+            dialed_exten=dialed_exten,
+            header_tenant=header_tenant,
+        )
+
+    def _count_active_tenant_calls(self, tenant_key: str, caller_num: str) -> tuple[int, int]:
+        t_norm = tenant_key.strip().lower()
+        c_norm = (caller_num or "").strip().lower()
+        total = 0
+        per_caller = 0
+        for meta in list(self.sip_call_metadata.values()) + list(self.web_call_metadata.values()):
+            if str(meta.get("tenant_key") or "").strip().lower() == t_norm:
+                total += 1
+                if c_norm and str(meta.get("caller_handle") or "").strip().lower() == c_norm:
+                    per_caller += 1
+        return total, per_caller
+
+    async def _hangup_channel(self, channel_id: str, reason: str = "", ari_reason: str = "") -> None:
         logger.info(f"✂️ [ARI] We hang up channel {channel_id}" + (f" - {reason}" if reason else ""))
         try:
             http_session = await self._get_http_session()
-            del_url = f"{ARI_URL}/channels/{channel_id}"
-            await http_session.delete(del_url)
+            del_url = f"{self._ari_url()}/channels/{channel_id}"
+            params = {"reason": ari_reason} if ari_reason else None
+            await http_session.delete(del_url, params=params)
         except Exception:
             pass
 

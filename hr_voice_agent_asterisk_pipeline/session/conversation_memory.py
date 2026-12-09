@@ -27,9 +27,9 @@ INTERRUPTION_WORDS = {
 @dataclass
 class ConversationMemory:
 
-    # Employee
-    employee_id: Optional[int] = None
-    employee_name: Optional[str] = None
+    # Caller
+    caller_id: Optional[int] = None
+    caller_name: Optional[str] = None
 
     # Current Intent
     current_intent: Optional[str] = None
@@ -111,8 +111,8 @@ class ConversationMemory:
 
     def reset(self):
 
-        self.employee_id = None
-        self.employee_name = None
+        self.caller_id = None
+        self.caller_name = None
         self.current_intent = None
         self.pending_action = None
 

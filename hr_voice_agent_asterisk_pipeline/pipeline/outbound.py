@@ -28,10 +28,6 @@ from config import ARI_URL, ARI_APP_NAME
 
 logger = logging.getLogger("asterisk.outbound")
 
-CALL_TYPES = ("assistant", "leave_verification", "scheduled_reminder", "policy_acknowledgement")
-NEEDS_EMPLOYEE = ("leave_verification", "scheduled_reminder", "policy_acknowledgement")
-
-
 POLL_SECONDS = 2.0     # how often an unanswered call is checked
 
 
@@ -86,6 +82,46 @@ class OutboundSettings:
             api_key=os.getenv("OUTBOUND_API_KEY", "").strip(),
         )
 
+    @classmethod
+    def for_tenant(cls, org: Dict[str, Any], base: Optional["OutboundSettings"] = None) -> "OutboundSettings":
+        """Overlay organization telephony_config onto base OutboundSettings."""
+        b = base or cls.from_env()
+        telephony = org.get("telephony_config") or {}
+        if not telephony:
+            return b
+
+        def _int_opt(val: Any, fallback: int) -> int:
+            try:
+                return int(val) if val is not None else fallback
+            except (TypeError, ValueError):
+                return fallback
+
+        raw_prefixes = telephony.get("outbound_allowed_prefixes")
+        if isinstance(raw_prefixes, list) and raw_prefixes:
+            prefixes = tuple(str(p).strip().lstrip("+") for p in raw_prefixes if str(p).strip())
+        elif isinstance(raw_prefixes, str) and raw_prefixes.strip():
+            prefixes = tuple(p.strip().lstrip("+") for p in raw_prefixes.split(",") if p.strip())
+        else:
+            prefixes = b.allowed_prefixes
+
+        caller_digits = re.sub(r"\D", "", str(telephony.get("sip_caller_id") or "")) or b.caller_id
+        country = re.sub(r"\D", "", str(telephony.get("outbound_default_country_code") or "")) or b.country_code
+        trunk = str(telephony.get("outbound_trunk_endpoint") or "").strip() or b.trunk_endpoint
+        dial_plus = b.dial_plus if telephony.get("outbound_dial_plus") is None else bool(telephony.get("outbound_dial_plus"))
+
+        return cls(
+            trunk_endpoint=trunk,
+            caller_id=caller_digits,
+            country_code=country,
+            allowed_prefixes=prefixes or b.allowed_prefixes,
+            max_calls=_int_opt(telephony.get("outbound_max_concurrent_calls"), b.max_calls),
+            ring_timeout=_int_opt(telephony.get("outbound_ring_timeout_seconds"), b.ring_timeout),
+            dial_plus=dial_plus,
+            api_host=b.api_host,
+            api_port=b.api_port,
+            api_key=b.api_key,
+        )
+
 
 def normalize_number(raw: str, country_code: str = "91") -> str:
     """'+91 89253 55704', '08925355704', '8925355704', '918925355704' -> '918925355704' (digits only)."""
@@ -112,20 +148,25 @@ class OutboundDialer:
         self.settings = settings or OutboundSettings.from_env()
 
     # ── public API ───────────────────────────────────────────────────────────
-    async def dial(self, to_number: str = "", call_type: str = "assistant", employee_id: str = "",
-                   employee_name: str = "", reminder_prompt: str = "") -> Dict[str, Any]:
+    async def dial(self, to_number: str = "", call_type: str = "assistant", caller_id: str = "",
+                   caller_name: str = "", reminder_prompt: str = "", tenant_key: Optional[str] = None) -> Dict[str, Any]:
         s = self.settings
-        call_type = (call_type or "assistant").strip()
-        if call_type not in CALL_TYPES:
-            raise OutboundError(f"callType must be one of: {', '.join(CALL_TYPES)}")
+        org: Optional[Dict[str, Any]] = None
+        if tenant_key:
+            from runtime.replica_store import get_replica_store
+            org = get_replica_store().get_organization(tenant_key)
+            if org is None:
+                raise OutboundError(f"Organization '{tenant_key}' is not synced.", 404)
+            telephony = org.get("telephony_config") or {}
+            if telephony.get("outbound_enabled") is False:
+                raise OutboundError(f"Outbound calling is disabled for organization '{tenant_key}'.", 403)
+            s = OutboundSettings.for_tenant(org, base=self.settings)
+
+        call_type = (call_type or "assistant").strip() or "assistant"
         if not s.caller_id:
             raise OutboundError("OUTBOUND_CALLER_ID is not configured.", 500)
 
-        employee_id = re.sub(r"\D", "", employee_id or "")
-        if call_type in NEEDS_EMPLOYEE:
-            if not employee_id:
-                raise OutboundError(f"employeeId is required for callType '{call_type}'.")
-            to_number, employee_name = self._resolve_employee(employee_id, to_number, employee_name)
+        caller_id = re.sub(r"\D", "", caller_id or "")
         digits = normalize_number(to_number, s.country_code)
 
         if not any(digits.startswith(p) for p in s.allowed_prefixes):
@@ -133,13 +174,18 @@ class OutboundDialer:
         from security.call_blocklist import is_number_blocked
         if is_number_blocked("+" + digits):
             raise OutboundError("That number is on the blocklist.", 403)
+        if org is not None:
+            blocked = {str(b).strip().lower() for b in ((org.get("telephony_config") or {}).get("blocked_numbers") or []) if b}
+            if ("+" + digits) in blocked or digits in blocked:
+                raise OutboundError("That number is on the organization blocklist.", 403)
         if len(self.server.outbound_calls) >= s.max_calls:
             raise OutboundError("All outbound lines are busy. Try again shortly.", 503)
 
         channel_id = str(uuid.uuid4())
         self.server.outbound_calls[channel_id] = {
             "status": "dialing", "to_number": "+" + digits, "call_type": call_type,
-            "employee_id": employee_id, "employee_name": employee_name or "", "reminder_prompt": reminder_prompt or "",
+            "caller_id": caller_id, "caller_name": caller_name or "", "reminder_prompt": reminder_prompt or "",
+            "tenant_key": tenant_key.strip().lower() if tenant_key else "",
         }
         dial_number = ("+" if s.dial_plus else "") + digits
         params = {
@@ -172,19 +218,6 @@ class OutboundDialer:
                 for cid, rec in self.server.outbound_calls.items()]
 
     # ── helpers ──────────────────────────────────────────────────────────────
-    def _resolve_employee(self, employee_id: str, to_number: str, employee_name: str):
-        """Fill in the employee's name (and phone, if none given) from the HR database."""
-        if to_number and employee_name:
-            return to_number, employee_name
-        try:
-            from services.employee_service import EmployeeService
-            contact = EmployeeService().get_employee_contact(employee_id)
-        except Exception as exc:
-            raise OutboundError(f"Employee lookup failed: {exc}", 500) from exc
-        if not contact:
-            raise OutboundError(f"Employee {employee_id} was not found or has no phone number.", 404)
-        return to_number or contact["phone_number"], employee_name or contact["full_name"]
-
     async def _watch_unanswered(self, channel_id: str) -> None:
         """Free the line if the callee never answers (busy / rejected / no answer / bad number)."""
         loop = asyncio.get_running_loop()
@@ -230,9 +263,10 @@ def build_api_app(dialer: OutboundDialer) -> web.Application:
             result = await dialer.dial(
                 to_number=str(body.get("to", "")),
                 call_type=str(body.get("callType", "assistant")),
-                employee_id=str(body.get("employeeId", "")),
-                employee_name=str(body.get("employeeName", "")),
+                caller_id=str(body.get("callerId") or body.get("customerId") or ""),
+                caller_name=str(body.get("callerName") or body.get("customerName") or ""),
                 reminder_prompt=str(body.get("reminderPrompt", "")),
+                tenant_key=(body.get("tenantKey") or body.get("tenant_key") or None),
             )
         except OutboundError as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
