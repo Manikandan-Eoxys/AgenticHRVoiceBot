@@ -375,9 +375,12 @@ class AsteriskVoiceSession(BaseTelephonySession):
                 target_lang=vs["sarvam_language_code"],
                 source_lang="en-IN",
                 enabled=vs["translator_enabled"],
-                mode=TRANSLATION_MODE,
-                numerals_format=TRANSLATION_NUMERALS_FORMAT,
-                model=TRANSLATOR_MODEL,
+                speaker_gender=vs.get("translator_speaker_gender", "Female"),
+                mode=vs.get("translator_mode", TRANSLATION_MODE),
+                numerals_format=vs.get("translator_numerals_format", TRANSLATION_NUMERALS_FORMAT),
+                model=vs.get("translator_model", TRANSLATOR_MODEL),
+                base_url=vs.get("translator_base_url") or None,
+                fallback=vs.get("translator_fallback"),
                 allow_env_fallback=False,
             )
         else:
@@ -543,6 +546,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
             self._wav_writer.setsampwidth(2)
             self._wav_writer.setframerate(self.sample_rate)
             logger.info(f"🎙️ [Recording] Local audio recording started at: {self._recording_wav_path}")
+            self._emit_session_event("RECORDING_STARTED")
         except Exception as e:
             logger.warning(f"Could not initialize local audio recording: {e}")
 
@@ -1452,6 +1456,7 @@ class AsteriskVoiceSession(BaseTelephonySession):
         if ok:
             self.transferred = True
             self.coordinator_connected = True
+            self._emit_session_event("TRANSFERRED", call_state="TRANSFERRED", metadata={"target": target})
             # Release the AI session shortly after the tool returns. It must NOT hang up the caller:
             # hangup() skips the ARI channel delete once `transferred` is set.
             asyncio.get_running_loop().call_later(1.0, lambda: asyncio.ensure_future(self.hangup()))
@@ -1525,6 +1530,32 @@ class AsteriskVoiceSession(BaseTelephonySession):
                 logger.debug(f"ARI hangup notice: {e}")
 
         logger.info(f"✅ [Session {self.call_uuid}] Call session closed cleanly.")
+
+    def _emit_session_event(
+        self,
+        event_type: str,
+        *,
+        call_state: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if self._runtime is None:
+            return
+        from runtime.webhooks import get_webhook_dispatcher
+
+        st = self._runtime.state
+        coro = get_webhook_dispatcher().dispatch_session_event(
+            tenant_key=st.tenant_key,
+            external_call_id=st.external_call_id,
+            event_type=event_type,
+            asterisk_channel_id=self.channel_id or None,
+            customer_phone_e164=st.caller_handle or None,
+            call_state=call_state,
+            metadata=metadata,
+        )
+        try:
+            asyncio.create_task(coro)
+        except RuntimeError:
+            pass
 
     async def _dispatch_call_completed(self) -> None:
         if self._runtime is None:

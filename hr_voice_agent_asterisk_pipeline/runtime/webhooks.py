@@ -76,6 +76,13 @@ class WebhookDispatcher:
         url = callbacks.get(callback_key)
         if url and isinstance(url, str) and url.strip():
             return url.strip()
+        if callback_key == "session_events_url":
+            for candidate in (
+                t_cb.get("call_completed_url"),
+                callbacks.get("call_completed_url"),
+            ):
+                if isinstance(candidate, str) and candidate.strip().endswith("/call-completed"):
+                    return candidate.strip()[: -len("/call-completed")] + "/session-events"
         base = os.getenv("CORE_CALLBACK_BASE_URL", "http://localhost:8080").rstrip("/")
         return f"{base}/api/v1/webhooks/voice-agent{default_path}"
 
@@ -209,6 +216,84 @@ class WebhookDispatcher:
             payload["department_hint"] = department_hint
         idemp = f"tkt:{external_call_id}:{uuid.uuid4().hex[:8]}"
         return await self._post_signed(url, payload, idemp, timeout_sec=5.0, max_attempts=2)
+
+    async def dispatch_session_event(
+        self,
+        tenant_key: str,
+        external_call_id: str,
+        event_type: str,
+        *,
+        asterisk_channel_id: Optional[str] = None,
+        asterisk_bridge_id: Optional[str] = None,
+        trunk_name: Optional[str] = None,
+        did_number_e164: Optional[str] = None,
+        customer_phone_e164: Optional[str] = None,
+        customer_name: Optional[str] = None,
+        direction: Optional[str] = None,
+        call_state: Optional[str] = None,
+        voice_agent_instance_code: Optional[str] = None,
+        occurred_at_utc: Optional[str] = None,
+        duration_seconds: Optional[int] = None,
+        termination_reason: Optional[str] = None,
+        recording_url: Optional[str] = None,
+        summary: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Dispatch real-time Asterisk/session lifecycle event to /api/v1/webhooks/voice-agent/session-events."""
+        from datetime import datetime, timezone
+
+        t_key = str(tenant_key or "").strip().lower()
+        if not t_key or not external_call_id:
+            return False, None
+
+        url = self._resolve_url("session_events_url", "/session-events", tenant_key=t_key)
+        ts_utc = occurred_at_utc or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        inst_code = voice_agent_instance_code or os.getenv("VOICE_AGENT_INSTANCE_CODE") or None
+
+        payload: Dict[str, Any] = {
+            "tenant_key": t_key,
+            "external_call_id": external_call_id,
+            "event_type": str(event_type).upper(),
+            "occurred_at_utc": ts_utc,
+        }
+        optional_fields: Dict[str, Any] = {
+            "asterisk_channel_id": asterisk_channel_id,
+            "asterisk_bridge_id": asterisk_bridge_id,
+            "trunk_name": trunk_name,
+            "did_number_e164": did_number_e164,
+            "customer_phone_e164": customer_phone_e164,
+            "customer_name": customer_name,
+            "direction": direction,
+            "call_state": call_state,
+            "voice_agent_instance_code": inst_code,
+            "duration_seconds": duration_seconds,
+            "termination_reason": termination_reason,
+            "recording_url": recording_url,
+            "summary": summary,
+            "metadata": metadata,
+        }
+        for k, v in optional_fields.items():
+            if v is not None:
+                payload[k] = v
+
+        idemp = idempotency_key or f"sevt:{t_key}:{external_call_id}:{payload['event_type']}:{uuid.uuid4().hex[:8]}"
+        try:
+            status, body = await self._post_signed(
+                url,
+                payload,
+                idemp,
+                timeout_sec=3.0,
+                max_attempts=1,
+                tenant_key=t_key,
+            )
+            if 200 <= status < 300:
+                return True, body
+            logger.debug("⚠️ [Webhook /session-events] event=%s call=%s status=%s", payload["event_type"], external_call_id, status)
+            return False, body
+        except Exception as exc:
+            logger.debug("⚠️ [Webhook /session-events] event=%s call=%s err=%s", payload["event_type"], external_call_id, exc)
+            return False, None
 
     # ── Merged Post-Call Webhook (5s -> 30s -> 2m -> 10m -> DLQ) ─────────────
 

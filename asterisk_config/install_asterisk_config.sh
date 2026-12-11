@@ -57,6 +57,19 @@ chown -R asterisk:asterisk "$KEYS_DIR" 2>/dev/null || true
 chmod 600 "$KEYS_DIR"/* 2>/dev/null || true
 echo "  ✅ TLS Keys configured in $KEYS_DIR"
 
+# Allow the invoking user (e.g. eoxys) to write dynamic tenant configs & reload Asterisk
+chmod 775 "$AST_DIR" 2>/dev/null || true
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+  usermod -aG asterisk "$SUDO_USER" 2>/dev/null || true
+  SUDOERS_FILE="/etc/sudoers.d/asterisk-voicebot"
+  cat > "$SUDOERS_FILE" <<EOF
+$SUDO_USER ALL=(root) NOPASSWD: /usr/sbin/asterisk -rx pjsip reload, /usr/sbin/asterisk -rx dialplan reload
+$SUDO_USER ALL=(root) NOPASSWD: /usr/bin/asterisk -rx pjsip reload, /usr/bin/asterisk -rx dialplan reload
+EOF
+  chmod 0440 "$SUDOERS_FILE"
+  echo "  ✅ Granted $SUDO_USER write access to $AST_DIR and passwordless asterisk reload"
+fi
+
 echo "🔄 Reloading Asterisk modules..."
 asterisk -rx "core reload" || true
 asterisk -rx "pjsip reload" || true

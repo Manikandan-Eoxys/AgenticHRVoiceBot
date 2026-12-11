@@ -60,6 +60,7 @@ async def _wait_for(cond, timeout=3.0):
 
 def test_browser_is_connected_to_the_coordinator_and_call_ends_when_they_hang_up(monkeypatch):
     async def main():
+        monkeypatch.setenv("OUTBOUND_TRUNK_ENDPOINT", "sip-outbound")
         monkeypatch.setenv("OUTBOUND_CALLER_ID", "918031451001")
         monkeypatch.setenv("COORDINATOR_DIAL_TIMEOUT_SECONDS", "5")
         fake = FakeAri()
@@ -102,10 +103,10 @@ def test_browser_is_connected_to_the_coordinator_and_call_ends_when_they_hang_up
             transfer = asyncio.create_task(server.transfers.transfer(bridge.call_uuid, "+91 89253 55704"))
             await _wait_for(lambda: fake.originated)
             coord = fake.originated[0]
-            assert coord["endpoint"] == "PJSIP/918925355704@plivo-outbound" and coord["callerId"] == "918031451001"
+            assert coord["endpoint"] == "PJSIP/918925355704@sip-outbound" and coord["callerId"] == "918031451001"
 
             # coordinator answers -> manager builds the Asterisk bridge and asks Asterisk for the relay connection
-            await server._handle_ari_event({"type": "StasisStart", "channel": {"id": coord["channelId"], "name": "PJSIP/plivo-outbound-1"}})
+            await server._handle_ari_event({"type": "StasisStart", "channel": {"id": coord["channelId"], "name": "PJSIP/sip-outbound-1"}})
             await _wait_for(lambda: fake.external)
             relay_uuid = fake.external[0]["data"]
 
@@ -144,6 +145,7 @@ def test_browser_is_connected_to_the_coordinator_and_call_ends_when_they_hang_up
 
 def test_browser_hanging_up_drops_the_coordinator(monkeypatch):
     async def main():
+        monkeypatch.setenv("OUTBOUND_TRUNK_ENDPOINT", "sip-outbound")
         monkeypatch.setenv("OUTBOUND_CALLER_ID", "918031451001")
         fake = FakeAri()
         async with TestServer(fake.app) as ari:

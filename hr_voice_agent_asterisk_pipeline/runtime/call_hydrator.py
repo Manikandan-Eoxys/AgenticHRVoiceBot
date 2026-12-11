@@ -183,6 +183,7 @@ def resolve_voice_settings(
 
     stt = dict(voice_cfg.get("stt") or {})
     tts = dict(voice_cfg.get("tts") or {})
+    translator_cfg = dict(voice_cfg.get("translator") or {}) if isinstance(voice_cfg.get("translator"), dict) else {}
     vad = dict(voice_cfg.get("vad") or {})
 
     lang = (
@@ -194,6 +195,7 @@ def resolve_voice_settings(
     )
     lang = str(lang).strip()
 
+    stt_fb = dict(stt.get("fallback") or {}) if isinstance(stt.get("fallback"), dict) else {}
     stt_provider = str(
         stt.get("provider") or (os.getenv("STT_PROVIDER", "deepgram") if use_env else "deepgram")
     ).strip().lower()
@@ -207,7 +209,18 @@ def resolve_voice_settings(
         or ((os.getenv("STT_API_KEY") or os.getenv("DEEPGRAM_API_KEY")) if use_env else "")
         or ""
     ).strip()
+    stt_base_url = str(stt.get("base_url") or stt_cred.get("base_url") or "").strip()
+    if not stt_api_key and stt_fb.get("provider"):
+        fb_prov = str(stt_fb.get("provider") or "").strip().lower()
+        fb_cred = _resolve_provider_creds(configured, "stt", fb_prov)
+        fb_key = str(stt_fb.get("api_key") or fb_cred.get("api_key") or "").strip()
+        if fb_key:
+            stt_provider = fb_prov
+            stt_model = str(stt_fb.get("model") or fb_cred.get("model") or stt_model).strip()
+            stt_api_key = fb_key
+            stt_base_url = str(stt_fb.get("base_url") or fb_cred.get("base_url") or stt_base_url).strip()
 
+    tts_fb = dict(tts.get("fallback") or {}) if isinstance(tts.get("fallback"), dict) else {}
     tts_provider = str(
         tts.get("provider") or (os.getenv("TTS_PROVIDER", "deepgram") if use_env else "deepgram")
     ).strip().lower()
@@ -227,6 +240,17 @@ def resolve_voice_settings(
         or ((os.getenv("TTS_API_KEY") or os.getenv("DEEPGRAM_API_KEY")) if use_env else "")
         or ""
     ).strip()
+    tts_base_url = str(tts.get("base_url") or tts_cred.get("base_url") or "").strip()
+    if not tts_api_key and tts_fb.get("provider"):
+        fb_prov = str(tts_fb.get("provider") or "").strip().lower()
+        fb_cred = _resolve_provider_creds(configured, "tts", fb_prov)
+        fb_key = str(tts_fb.get("api_key") or fb_cred.get("api_key") or "").strip()
+        if fb_key:
+            tts_provider = fb_prov
+            tts_model = str(tts_fb.get("model") or fb_cred.get("model") or tts_model).strip()
+            tts_voice = str(org_voice.get("tts_voice_id") or tts_fb.get("voice_id") or fb_cred.get("voice_id") or tts_voice).strip()
+            tts_api_key = fb_key
+            tts_base_url = str(tts_fb.get("base_url") or fb_cred.get("base_url") or tts_base_url).strip()
 
     # If org picked non-English Indic language and Sarvam is configured in configured_providers, auto-prefer Sarvam
     lang_prefix = lang.lower().split("-")[0]
@@ -266,15 +290,38 @@ def resolve_voice_settings(
     dg_lang = lang
     sarvam_lang = normalize_stt_lang(lang)
     sarvam_trans_cred = _resolve_provider_creds(configured, "translator", "sarvam")
+    trans_fb = dict(translator_cfg.get("fallback") or {}) if isinstance(translator_cfg.get("fallback"), dict) else {}
     translator_key = str(
-        sarvam_trans_cred.get("api_key")
+        translator_cfg.get("api_key")
+        or sarvam_trans_cred.get("api_key")
+        or trans_fb.get("api_key")
         or sarvam_tts_cred.get("api_key")
         or sarvam_stt_cred.get("api_key")
         or (tts_api_key if tts_provider == "sarvam" else "")
         or (os.getenv("TRANSLATOR_API_KEY") if use_env else "")
         or ""
     ).strip()
-    need_translator = is_indic_non_en and bool(translator_key)
+    translator_enabled_flag = translator_cfg.get("enabled")
+    if translator_enabled_flag is False:
+        need_translator = False
+    else:
+        need_translator = is_indic_non_en and bool(translator_key)
+
+    translator_model = str(
+        translator_cfg.get("model")
+        or sarvam_trans_cred.get("model")
+        or (os.getenv("TRANSLATOR_MODEL", "mayura:v1") if use_env else "mayura:v1")
+    ).strip()
+    translator_mode = str(
+        translator_cfg.get("mode")
+        or (os.getenv("TRANSLATION_MODE", "modern-colloquial") if use_env else "modern-colloquial")
+    ).strip()
+    translator_numerals = str(
+        translator_cfg.get("numerals_format")
+        or (os.getenv("TRANSLATION_NUMERALS_FORMAT", "international") if use_env else "international")
+    ).strip()
+    translator_gender = str(translator_cfg.get("speaker_gender") or "Female").strip()
+    translator_base_url = str(translator_cfg.get("base_url") or sarvam_trans_cred.get("base_url") or "").strip()
 
     return {
         "language": lang,
@@ -282,14 +329,24 @@ def resolve_voice_settings(
         "stt_model": stt_model,
         "stt_language": sarvam_lang if stt_provider == "sarvam" else dg_lang,
         "stt_api_key": stt_api_key,
+        "stt_base_url": stt_base_url,
+        "stt_fallback": stt_fb or None,
         "tts_provider": tts_provider,
         "tts_model": tts_model,
         "tts_voice": tts_voice,
         "tts_api_key": tts_api_key,
+        "tts_base_url": tts_base_url,
+        "tts_fallback": tts_fb or None,
         "sarvam_language_code": sarvam_lang,
         "sarvam_speaker": tts_voice or (os.getenv("MULTI_TTS_SPEAKER", "ritu_hi_customer") if use_env else "ritu_hi_customer"),
         "translator_enabled": need_translator,
         "translator_api_key": translator_key,
+        "translator_model": translator_model,
+        "translator_mode": translator_mode,
+        "translator_numerals_format": translator_numerals,
+        "translator_speaker_gender": translator_gender,
+        "translator_base_url": translator_base_url,
+        "translator_fallback": trans_fb or None,
         "vad_silence_timeout_ms": int(vad.get("silence_timeout_ms") or 650),
         "allow_barge_in": bool(vad.get("allow_barge_in", True)),
     }

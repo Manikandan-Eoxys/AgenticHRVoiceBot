@@ -1,7 +1,7 @@
-"""asterisk/outbound.py - place outbound calls (the HR bot phones someone) through the Plivo SIP trunk.
+"""asterisk/outbound.py - place outbound calls through the configured SIP trunk.
 
 Flow
-  1. dial() asks Asterisk (ARI  POST /channels) to call  PJSIP/<number>@plivo-outbound  with our caller ID,
+  1. dial() asks Asterisk (ARI POST /channels) to call PJSIP/<number>@<trunk_endpoint> with our caller ID,
      and registers the call in AsteriskServer.outbound_calls under a channel id we choose.
   2. The callee answers -> Asterisk sends StasisStart for that channel -> AsteriskServer sees the id in
      outbound_calls, skips "answer" (already answered) and bridges the call to AudioSocket.
@@ -49,13 +49,13 @@ def outbound_enabled() -> bool:
 
 @dataclass(frozen=True)
 class OutboundSettings:
-    trunk_endpoint: str = "plivo-outbound"      # [plivo-outbound] in pjsip.conf
-    caller_id: str = ""                          # your Plivo number, digits only (e.g. 918031451001)
+    trunk_endpoint: str = ""                     # PJSIP outbound trunk endpoint name (synced from frontend)
+    caller_id: str = ""                          # Outbound caller ID, digits only (synced from frontend)
     country_code: str = "91"
     allowed_prefixes: tuple = ("91",)
     max_calls: int = 2
     ring_timeout: int = 30
-    dial_plus: bool = False                      # send +91... instead of 91... to the trunk
+    dial_plus: bool = False                      # send +<digits> instead of <digits> to the trunk
     api_host: str = "127.0.0.1"
     api_port: int = 8090
     api_key: str = ""
@@ -70,7 +70,7 @@ class OutboundSettings:
 
         prefixes = tuple(p.strip().lstrip("+") for p in os.getenv("OUTBOUND_ALLOWED_PREFIXES", "91").split(",") if p.strip())
         return cls(
-            trunk_endpoint=os.getenv("OUTBOUND_TRUNK_ENDPOINT", "plivo-outbound").strip(),
+            trunk_endpoint=os.getenv("OUTBOUND_TRUNK_ENDPOINT", "").strip(),
             caller_id=re.sub(r"\D", "", os.getenv("OUTBOUND_CALLER_ID", "")),
             country_code=re.sub(r"\D", "", os.getenv("OUTBOUND_DEFAULT_COUNTRY_CODE", "91")) or "91",
             allowed_prefixes=prefixes or ("91",),
@@ -83,9 +83,35 @@ class OutboundSettings:
         )
 
     @classmethod
+    def from_platform(cls, base: Optional["OutboundSettings"] = None) -> "OutboundSettings":
+        """Overlay synced platform_config.asterisk_server defaults onto OutboundSettings."""
+        b = base or cls.from_env()
+        try:
+            from runtime.replica_store import get_replica_store
+            plat = get_replica_store().get_platform_config() or {}
+            ast_cfg = plat.get("asterisk_server") if isinstance(plat.get("asterisk_server"), dict) else {}
+        except Exception:
+            ast_cfg = {}
+        if not ast_cfg:
+            return b
+        caller_digits = b.caller_id or re.sub(r"\D", "", str(ast_cfg.get("default_outbound_caller_id") or ""))
+        return cls(
+            trunk_endpoint=b.trunk_endpoint,
+            caller_id=caller_digits,
+            country_code=b.country_code,
+            allowed_prefixes=b.allowed_prefixes,
+            max_calls=b.max_calls,
+            ring_timeout=b.ring_timeout,
+            dial_plus=b.dial_plus,
+            api_host=b.api_host,
+            api_port=b.api_port,
+            api_key=b.api_key,
+        )
+
+    @classmethod
     def for_tenant(cls, org: Dict[str, Any], base: Optional["OutboundSettings"] = None) -> "OutboundSettings":
         """Overlay organization telephony_config onto base OutboundSettings."""
-        b = base or cls.from_env()
+        b = base or cls.from_platform()
         telephony = org.get("telephony_config") or {}
         if not telephony:
             return b
@@ -104,9 +130,14 @@ class OutboundSettings:
         else:
             prefixes = b.allowed_prefixes
 
+        out_sip = telephony.get("outbound_sip_trunk") or (org.get("sip_trunks") or {}).get("outbound") or {}
+        trunk = (
+            str(telephony.get("outbound_trunk_endpoint") or "").strip()
+            or str(out_sip.get("trunkName") or out_sip.get("trunk_name") or "").strip()
+            or b.trunk_endpoint
+        )
         caller_digits = re.sub(r"\D", "", str(telephony.get("sip_caller_id") or "")) or b.caller_id
         country = re.sub(r"\D", "", str(telephony.get("outbound_default_country_code") or "")) or b.country_code
-        trunk = str(telephony.get("outbound_trunk_endpoint") or "").strip() or b.trunk_endpoint
         dial_plus = b.dial_plus if telephony.get("outbound_dial_plus") is None else bool(telephony.get("outbound_dial_plus"))
 
         return cls(
@@ -150,7 +181,7 @@ class OutboundDialer:
     # ── public API ───────────────────────────────────────────────────────────
     async def dial(self, to_number: str = "", call_type: str = "assistant", caller_id: str = "",
                    caller_name: str = "", reminder_prompt: str = "", tenant_key: Optional[str] = None) -> Dict[str, Any]:
-        s = self.settings
+        s = OutboundSettings.from_platform(self.settings)
         org: Optional[Dict[str, Any]] = None
         if tenant_key:
             from runtime.replica_store import get_replica_store
@@ -160,11 +191,13 @@ class OutboundDialer:
             telephony = org.get("telephony_config") or {}
             if telephony.get("outbound_enabled") is False:
                 raise OutboundError(f"Outbound calling is disabled for organization '{tenant_key}'.", 403)
-            s = OutboundSettings.for_tenant(org, base=self.settings)
+            s = OutboundSettings.for_tenant(org, base=s)
 
         call_type = (call_type or "assistant").strip() or "assistant"
+        if not s.trunk_endpoint:
+            raise OutboundError("Outbound SIP trunk endpoint is not configured.", 500)
         if not s.caller_id:
-            raise OutboundError("OUTBOUND_CALLER_ID is not configured.", 500)
+            raise OutboundError("Outbound caller ID is not configured.", 500)
 
         caller_id = re.sub(r"\D", "", caller_id or "")
         digits = normalize_number(to_number, s.country_code)

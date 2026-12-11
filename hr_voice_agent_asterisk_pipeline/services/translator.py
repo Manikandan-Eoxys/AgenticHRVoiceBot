@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import aiohttp
 
@@ -62,6 +62,8 @@ class SarvamTranslator:
         mode: str = "modern-colloquial",
         numerals_format: str = "international",
         model: str = "mayura:v1",
+        base_url: Optional[str] = None,
+        fallback: Optional[Dict[str, Any]] = None,
         timeout_seconds: float = 3.0,
         allow_env_fallback: Optional[bool] = None,
     ) -> None:
@@ -88,6 +90,8 @@ class SarvamTranslator:
         self.source_lang = normalize_lang_code(source_lang)
         self.enabled = enabled
         self.speaker_gender = speaker_gender
+        self.base_url = (base_url or "").strip()
+        self.fallback = dict(fallback) if isinstance(fallback, dict) else None
         self.timeout_seconds = timeout_seconds
         self.last_duration_ms: float = 0.0
 
@@ -124,46 +128,76 @@ class SarvamTranslator:
         if src == tgt or not self.enabled or not self.api_key:
             return cleaned
 
-        payload = {
-            "input": cleaned,
-            "source_language_code": src,
-            "target_language_code": tgt,
-            "speaker_gender": self.speaker_gender,
-            "mode": self.mode,
-            "model": self.model,
-            "numerals_format": self.numerals_format,
-        }
-        headers = {
-            "api-subscription-key": self.api_key,
-            "Content-Type": "application/json",
-        }
+        attempts: list[Dict[str, Any]] = [
+            {
+                "api_key": self.api_key,
+                "speaker_gender": self.speaker_gender,
+                "mode": self.mode,
+                "model": self.model,
+                "numerals_format": self.numerals_format,
+                "base_url": self.base_url,
+            }
+        ]
+        if self.fallback and (self.fallback.get("enabled", True) is not False) and (self.fallback.get("api_key") or self.api_key):
+            attempts.append(
+                {
+                    "api_key": str(self.fallback.get("api_key") or self.api_key).strip(),
+                    "speaker_gender": str(self.fallback.get("speaker_gender") or self.speaker_gender).strip(),
+                    "mode": str(self.fallback.get("mode") or self.mode).strip(),
+                    "model": str(self.fallback.get("model") or self.model).strip(),
+                    "numerals_format": str(self.fallback.get("numerals_format") or self.numerals_format).strip(),
+                    "base_url": str(self.fallback.get("base_url") or self.base_url).strip(),
+                }
+            )
 
-        t0 = time.time()
-        try:
-            session = await self._get_session()
-            async with session.post(self.TRANSLATE_URL, json=payload, headers=headers) as resp:
-                elapsed_ms = (time.time() - t0) * 1000
-                self.last_duration_ms = elapsed_ms
-                if resp.status == 200:
-                    data = await resp.json()
-                    translated = (data.get("translated_text") or "").strip()
-                    logger.info(
-                        f"🌐 [Translate {elapsed_ms:.1f}ms] ({src} -> {tgt}): "
-                        f"'{cleaned[:50]}' => '{translated[:50]}'"
-                    )
-                    return translated or cleaned
-                else:
-                    err_body = await resp.text()
-                    logger.warning(
-                        f"⚠️ [Sarvam Translate HTTP {resp.status} in {elapsed_ms:.1f}ms]: {err_body}"
-                    )
-                    return cleaned
-        except asyncio.TimeoutError:
-            logger.warning(f"⚠️ [Sarvam Translate Timeout] ({src} -> {tgt}) timed out after {self.timeout_seconds}s")
-            return cleaned
-        except Exception as e:
-            logger.error(f"❌ [Sarvam Translate Error]: {e}")
-            return cleaned
+        session = await self._get_session()
+        for idx, cfg in enumerate(attempts):
+            payload = {
+                "input": cleaned,
+                "source_language_code": src,
+                "target_language_code": tgt,
+                "speaker_gender": cfg["speaker_gender"],
+                "mode": cfg["mode"],
+                "model": cfg["model"],
+                "numerals_format": cfg["numerals_format"],
+            }
+            headers = {
+                "api-subscription-key": cfg["api_key"],
+                "Content-Type": "application/json",
+            }
+            raw_base = cfg["base_url"]
+            if raw_base:
+                url = raw_base if raw_base.rstrip("/").endswith("/translate") else f"{raw_base.rstrip('/')}/translate"
+            else:
+                url = self.TRANSLATE_URL
+
+            t0 = time.time()
+            try:
+                async with session.post(url, json=payload, headers=headers) as resp:
+                    elapsed_ms = (time.time() - t0) * 1000
+                    self.last_duration_ms = elapsed_ms
+                    if resp.status == 200:
+                        data = await resp.json()
+                        translated = (data.get("translated_text") or "").strip()
+                        logger.info(
+                            f"🌐 [Translate {elapsed_ms:.1f}ms] ({src} -> {tgt}): "
+                            f"'{cleaned[:50]}' => '{translated[:50]}'"
+                        )
+                        if translated:
+                            return translated
+                    else:
+                        err_body = await resp.text()
+                        logger.warning(
+                            f"⚠️ [Sarvam Translate HTTP {resp.status} in {elapsed_ms:.1f}ms]: {err_body}"
+                        )
+            except asyncio.TimeoutError:
+                logger.warning(f"⚠️ [Sarvam Translate Timeout] ({src} -> {tgt}) timed out after {self.timeout_seconds}s")
+            except Exception as e:
+                logger.error(f"❌ [Sarvam Translate Error]: {e}")
+            if idx + 1 < len(attempts):
+                logger.info("🔁 [Translate] Retrying with configured fallback translator.")
+
+        return cleaned
 
     async def to_english(self, user_text: str, source_lang: Optional[str] = None) -> str:
         """Translates non-English caller text (e.g. Kannada) into English for the LLM."""

@@ -127,6 +127,10 @@ async def run_asterisk_telephony_server() -> None:
         replica_store.synced_organization_count(),
         vector_store.document_count(),
     )
+    from runtime.asterisk_sync import sync_asterisk_configs
+
+    ast_sync_res = sync_asterisk_configs(replica_store)
+    logger.info("📞 Asterisk tenant sync on startup: %s", ast_sync_res)
 
     # 6. Initialize and run Asterisk Telephony Server
     server = AsteriskServer()

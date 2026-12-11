@@ -1,4 +1,4 @@
-"""asterisk/transfer.py - hand a live phone call to a human (the HR coordinator) through the Plivo trunk.
+"""asterisk/transfer.py - hand a live phone call to a human coordinator through the configured SIP trunk.
 
 Two kinds of caller are supported:
   * phone calls  - the caller is an Asterisk channel in a bridge with the AI's AudioSocket channel;
@@ -7,7 +7,7 @@ Two kinds of caller are supported:
 
 Phone-call flow (TRANSFER_MODE=bridge, the default)  -  the caller NEVER leaves the Stasis app
   1. A ring tone is streamed to the caller (over the AI's AudioSocket) while we dial.
-  2. ARI originate  PJSIP/<digits>@plivo-outbound  (caller ID = your Plivo number).
+  2. ARI originate  PJSIP/<digits>@<trunk_endpoint>  (caller ID = tenant/platform caller ID).
   3. The coordinator answers -> Asterisk sends StasisStart for that leg.
   4. The session is flagged "transferred" FIRST (so nothing that follows can hang up the caller), then the
      coordinator is added to the caller's bridge and the AI's AudioSocket channel is removed + hung up.
@@ -87,17 +87,22 @@ class TransferManager:
 
     # ── used by the voice session (through AsteriskServer) ──────────────────
     async def transfer(self, caller_channel_id: str, target: str, session: Any = None) -> bool:
-        s = OutboundSettings.from_env()
+        s = OutboundSettings.from_platform()
+        if session is not None and getattr(session, "_runtime", None) is not None:
+            s = OutboundSettings.for_tenant(session._runtime.org, base=s)
         try:
             digits = normalize_number(target, s.country_code)
         except OutboundError as exc:
             logger.warning("🔀 [Transfer] bad target %r: %s", target, exc)
             return False
         if not any(digits.startswith(p) for p in s.allowed_prefixes):
-            logger.warning("🔀 [Transfer] +%s is outside OUTBOUND_ALLOWED_PREFIXES (%s)", digits, ",".join(s.allowed_prefixes))
+            logger.warning("🔀 [Transfer] +%s is outside allowed prefixes (%s)", digits, ",".join(s.allowed_prefixes))
+            return False
+        if not s.trunk_endpoint:
+            logger.error("🔀 [Transfer] outbound trunk endpoint is not configured - cannot dial coordinator")
             return False
         if not s.caller_id:
-            logger.error("🔀 [Transfer] OUTBOUND_CALLER_ID is not set in .env - cannot dial the coordinator")
+            logger.error("🔀 [Transfer] outbound caller ID is not configured - cannot dial coordinator")
             return False
 
         bridge_id = self.server.active_bridges.get(caller_channel_id)

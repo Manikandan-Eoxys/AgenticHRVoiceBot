@@ -237,7 +237,14 @@ class AsteriskServer:
                         "external_call_id": f"sip_{channel_id}",
                         "caller_handle": callee,
                         "channel_type": "TELEPHONE_CALL",
+                        "direction": "OUTBOUND",
                     }
+                    self._emit_session_event(
+                        channel_id,
+                        "CHANNEL_CREATED",
+                        call_state="UP",
+                        direction="OUTBOUND",
+                    )
                 self.channel_callers[channel_id] = callee
                 await self._setup_incoming_call(channel_id, callee, answer=False)
                 return
@@ -292,6 +299,14 @@ class AsteriskServer:
                     if not allowed and reason == "AFTER_HOURS_DISCONNECT":
                         sip_meta["after_hours_message"] = reject_msg
                     self.sip_call_metadata[channel_id] = sip_meta
+                    self._emit_session_event(
+                        channel_id,
+                        "CHANNEL_CREATED",
+                        call_state="RINGING",
+                        direction="INBOUND",
+                        did_number_e164=dialed_exten or None,
+                        trunk_name=channel_name.split("/")[1].split("-")[0] if "/" in channel_name else None,
+                    )
 
             self.channel_callers[channel_id] = caller_num
             await self._setup_incoming_call(channel_id, caller_num)
@@ -310,6 +325,8 @@ class AsteriskServer:
             channel_id = event.get("channel", {}).get("id")
             if self._is_call_leg(channel_id):
                 logger.info(f"🔔 [ARI] Hangup requested on {channel_id} cause={event.get('cause')} soft={event.get('soft')}")
+            if channel_id:
+                self._emit_session_event(channel_id, "CHANNEL_HANGUP")
 
         elif event_type == "ChannelStateChange":
             channel_id = event.get("channel", {}).get("id")
@@ -328,6 +345,8 @@ class AsteriskServer:
             session = self.active_sessions.get(channel_id) if channel_id else None
             if session and digit is not None:
                 session.on_dtmf_digit(str(digit))
+            if channel_id and digit is not None:
+                self._emit_session_event(channel_id, "DTMF_RECEIVED", metadata={"digit": str(digit)})
 
     async def _setup_incoming_call(self, channel_id: str, caller_num: str, answer: bool = True) -> None:
         """Answers channel (inbound only), creates externalMedia channel pointing to AudioSocket, and mixes them."""
@@ -342,6 +361,7 @@ class AsteriskServer:
                         logger.error(f"Failed to answer channel {channel_id}: {resp.status}")
                         await self._cleanup_call(channel_id)
                         return
+                self._emit_session_event(channel_id, "ANSWERED", call_state="UP")
 
             # 2. Register standard RFC 4122 UUID (required by Asterisk res_audiosocket)
             call_uuid = str(uuid.uuid4())
@@ -388,6 +408,12 @@ class AsteriskServer:
             async with http_session.post(add_url, params=params) as resp:
                 if resp.status in (200, 204):
                     logger.info(f"✅ [ARI Bridge {bridge_id}] Caller {channel_id} ↔ AudioSocket {ext_channel_id} bridged successfully.")
+                    self._emit_session_event(
+                        channel_id,
+                        "BRIDGED",
+                        call_state="BRIDGED",
+                        asterisk_bridge_id=bridge_id,
+                    )
                 else:
                     logger.error(f"Failed to bridge channels: {resp.status}")
                     await self._cleanup_call(channel_id)
@@ -497,11 +523,58 @@ class AsteriskServer:
         if session:
             await session.hangup()
 
+        self._emit_session_event(channel_id, "CALL_ENDED", call_state="ENDED")
+        self.sip_call_metadata.pop(channel_id, None)
         self.channel_callers.pop(channel_id, None)
         self.outbound_calls.pop(channel_id, None)
         pending_uuid = self.pending_channels.pop(channel_id, None)
         if pending_uuid:
             self.pending_call_uuids.pop(pending_uuid, None)
+
+    def _emit_session_event(
+        self,
+        channel_id: str,
+        event_type: str,
+        *,
+        call_state: Optional[str] = None,
+        direction: Optional[str] = None,
+        asterisk_bridge_id: Optional[str] = None,
+        trunk_name: Optional[str] = None,
+        did_number_e164: Optional[str] = None,
+        duration_seconds: Optional[int] = None,
+        termination_reason: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Fire-and-forget dispatch of real-time Asterisk session lifecycle event."""
+        meta = self.sip_call_metadata.get(channel_id)
+        if not meta:
+            return
+        tenant_key = str(meta.get("tenant_key") or "").strip().lower()
+        ext_call_id = str(meta.get("external_call_id") or f"sip_{channel_id}").strip()
+        if not tenant_key:
+            return
+        from runtime.webhooks import get_webhook_dispatcher
+
+        coro = get_webhook_dispatcher().dispatch_session_event(
+            tenant_key=tenant_key,
+            external_call_id=ext_call_id,
+            event_type=event_type,
+            asterisk_channel_id=channel_id,
+            asterisk_bridge_id=asterisk_bridge_id or self.active_bridges.get(channel_id),
+            trunk_name=trunk_name,
+            did_number_e164=did_number_e164,
+            customer_phone_e164=str(meta.get("caller_handle") or "").strip() or None,
+            customer_name=str(meta.get("caller_name") or "").strip() or None,
+            direction=direction or str(meta.get("direction") or "INBOUND"),
+            call_state=call_state,
+            duration_seconds=duration_seconds,
+            termination_reason=termination_reason,
+            metadata=metadata,
+        )
+        try:
+            asyncio.create_task(coro)
+        except RuntimeError:
+            pass
 
     def _is_call_leg(self, channel_id: Optional[str]) -> bool:
         t = self.transfers

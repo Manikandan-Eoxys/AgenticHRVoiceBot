@@ -70,29 +70,58 @@ def _hash_fallback_embedding(text: str, dim: int = 256) -> np.ndarray:
 
 
 class Embedder:
-    """Computes normalized float32 embeddings using synced embedding_config (GEMINI/OPENAI/OLLAMA)."""
+    """Computes normalized float32 embeddings using synced embedding_config (GEMINI/OPENAI/OPENROUTER/OLLAMA)."""
+
+    async def _embed_single_config(self, texts: List[str], cfg: Dict[str, Any]) -> Optional[List[np.ndarray]]:
+        provider = str(cfg.get("provider") or "").strip().upper()
+        model = str(cfg.get("model") or "").strip()
+        api_key = str(cfg.get("api_key") or "").strip()
+        base_url = str(cfg.get("base_url") or "").strip()
+        dimensions_raw = cfg.get("dimensions")
+        dimensions = int(dimensions_raw) if dimensions_raw else None
+
+        if provider == "GEMINI" and api_key:
+            return await self._embed_gemini(texts, model or "text-embedding-004", api_key)
+        if provider == "OPENAI" and api_key:
+            return await self._embed_openai(
+                texts,
+                model or "text-embedding-3-small",
+                api_key,
+                base_url or "https://api.openai.com/v1",
+                dimensions=dimensions,
+            )
+        if provider == "OPENROUTER" and api_key:
+            return await self._embed_openai(
+                texts,
+                model or "openai/text-embedding-3-small",
+                api_key,
+                base_url or "https://openrouter.ai/api/v1",
+                dimensions=dimensions,
+            )
+        if provider == "OLLAMA":
+            ollama_base = (base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
+            if ollama_base.endswith("/v1"):
+                ollama_base = ollama_base[:-3]
+            return await self._embed_ollama(texts, model or "nomic-embed-text", ollama_base)
+        return None
 
     async def embed_texts(self, texts: List[str], embedding_config: Optional[Dict[str, Any]] = None) -> List[np.ndarray]:
         if not texts:
             return []
         cfg = embedding_config or {}
-        provider = str(cfg.get("provider") or "").strip().upper()
-        model = str(cfg.get("model") or "").strip()
-        api_key = str(cfg.get("api_key") or "").strip()
-        base_url = str(cfg.get("base_url") or "").strip()
+        candidates = [cfg]
+        if isinstance(cfg.get("fallback"), dict):
+            candidates.append(cfg["fallback"])
 
-        try:
-            if provider == "GEMINI" and api_key:
-                return await self._embed_gemini(texts, model or "text-embedding-004", api_key)
-            if provider == "OPENAI" and api_key:
-                return await self._embed_openai(texts, model or "text-embedding-3-small", api_key, base_url or "https://api.openai.com/v1")
-            if provider == "OLLAMA":
-                ollama_base = (base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
-                if ollama_base.endswith("/v1"):
-                    ollama_base = ollama_base[:-3]
-                return await self._embed_ollama(texts, model or "nomic-embed-text", ollama_base)
-        except Exception as exc:
-            logger.warning("External embedding (%s/%s) failed, using local fallback: %s", provider, model, exc)
+        for cand in candidates:
+            provider = str(cand.get("provider") or "").strip().upper()
+            model = str(cand.get("model") or "").strip()
+            try:
+                vecs = await self._embed_single_config(texts, cand)
+                if vecs is not None:
+                    return vecs
+            except Exception as exc:
+                logger.warning("External embedding (%s/%s) failed: %s", provider, model, exc)
 
         return [_hash_fallback_embedding(t) for t in texts]
 
@@ -120,12 +149,22 @@ class Embedder:
                     raise RuntimeError("Gemini embed returned unexpected count")
                 return out
 
-    async def _embed_openai(self, texts: List[str], model: str, api_key: str, base_url: str) -> List[np.ndarray]:
+    async def _embed_openai(
+        self,
+        texts: List[str],
+        model: str,
+        api_key: str,
+        base_url: str,
+        dimensions: Optional[int] = None,
+    ) -> List[np.ndarray]:
         url = f"{base_url.rstrip('/')}/embeddings"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        body: Dict[str, Any] = {"model": model, "input": texts}
+        if dimensions and dimensions > 0:
+            body["dimensions"] = dimensions
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, headers=headers, json={"model": model, "input": texts}) as resp:
+            async with session.post(url, headers=headers, json=body) as resp:
                 if resp.status >= 400:
                     raise RuntimeError(f"OpenAI embed HTTP {resp.status}: {await resp.text()}")
                 data = await resp.json()

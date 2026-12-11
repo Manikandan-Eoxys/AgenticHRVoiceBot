@@ -9,7 +9,7 @@ import pipeline.outbound as ob
 import pipeline.server as srv
 from pipeline.outbound import OutboundDialer, OutboundError, OutboundSettings, build_api_app, normalize_number
 
-SETTINGS = OutboundSettings(caller_id="918031451001", api_key="k" * 24)
+SETTINGS = OutboundSettings(trunk_endpoint="sip-outbound", caller_id="918031451001", api_key="k" * 24)
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -90,7 +90,7 @@ def test_dial_sends_correct_originate_request(monkeypatch):
     async def body(fake, server, dialer):
         result = await dialer.dial("+91 89253 55704", "assistant")
         sent = fake.originated[0]
-        assert sent["endpoint"] == "PJSIP/918925355704@plivo-outbound"
+        assert sent["endpoint"] == "PJSIP/918925355704@sip-outbound"
         assert sent["callerId"] == "918031451001"
         assert sent["app"] == ob.ARI_APP_NAME and sent["appArgs"] == "outbound"
         assert sent["channelId"] == result["channelId"]
@@ -121,7 +121,7 @@ def test_dial_enforces_line_limit(monkeypatch):
         with pytest.raises(OutboundError) as e:
             await dialer.dial("+918925355706")
         assert e.value.status == 503
-    asyncio.run(_with_fake_ari(monkeypatch, body, OutboundSettings(caller_id="918031451001", max_calls=2)))
+    asyncio.run(_with_fake_ari(monkeypatch, body, OutboundSettings(trunk_endpoint="sip-outbound", caller_id="918031451001", max_calls=2)))
 
 
 def test_unanswered_call_frees_the_line(monkeypatch):
@@ -138,7 +138,7 @@ def test_answered_outbound_call_is_bridged_without_answering_again(monkeypatch):
         result = await dialer.dial("+918925355704", "assistant")
         cid = result["channelId"]
         await server._handle_ari_event({"type": "StasisStart",
-                                        "channel": {"id": cid, "name": "PJSIP/plivo-outbound-00000001",
+                                        "channel": {"id": cid, "name": "PJSIP/sip-outbound-00000001",
                                                     "caller": {"number": "918031451001"}}})
         assert fake.answered == []                                  # already answered by the callee
         assert fake.added == [f"{cid},ext-1"]                       # bridged to AudioSocket

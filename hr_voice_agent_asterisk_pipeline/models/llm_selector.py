@@ -140,12 +140,74 @@ def build_llm(choice: Optional[LLMChoice] = None):
     return FallbackLLM(primary_llm=cloud_llm, fallback_llm=local)
 
 
+def _build_single_llm_from_cfg(
+    cfg: Dict[str, Any],
+    configured_llm_providers: Optional[list[Dict[str, Any]]] = None,
+    allow_env_fallback: Optional[bool] = None,
+) -> tuple[Optional[Any], Optional[LLMChoice]]:
+    """Build one LLM instance + LLMChoice from a single config dict without fallback wrapping."""
+    from models.llm_types import OpenAICompatibleLLM
+    from models.ollama_llm import OllamaLLM
+
+    ollama_model = _setting("OLLAMA_MODEL", "qwen3:8b")
+    ollama_url = _setting("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    use_env = bool(allow_env_fallback)
+    work = dict(cfg or {})
+    provider = str(work.get("provider") or "").strip().lower()
+    if not provider:
+        return None, None
+
+    if provider != "ollama" and not _valid_key(work.get("api_key")):
+        for item in (configured_llm_providers or []):
+            if str(item.get("provider") or "").strip().lower() == provider and _valid_key(item.get("api_key")):
+                work["api_key"] = item.get("api_key")
+                if not work.get("base_url") and item.get("base_url"):
+                    work["base_url"] = item.get("base_url")
+                if not work.get("model") and item.get("model"):
+                    work["model"] = item.get("model")
+                break
+        if use_env and not _valid_key(work.get("api_key")):
+            env_key = _setting(f"{provider.upper()}_API_KEY")
+            if _valid_key(env_key):
+                work["api_key"] = env_key
+
+    temp = float(work["temperature"]) if work.get("temperature") is not None else None
+    max_tok = int(work["max_tokens"]) if work.get("max_tokens") is not None else None
+
+    if provider == "ollama":
+        model = str(work.get("model") or ollama_model).strip()
+        base_url = str(work.get("base_url") or ollama_url).strip()
+        choice = LLMChoice("ollama", model, base_url, "", "synced_config", model, base_url, temp, max_tok)
+        return OllamaLLM(model=model, base_url=base_url, think=False), choice
+
+    api_key = str(work.get("api_key") or "").strip()
+    if provider in PROVIDER_BASE_URLS and _valid_key(api_key):
+        raw_model = str(work.get("model") or PROVIDER_DEFAULT_MODELS.get(provider, "gpt-4o-mini")).strip()
+        model = _DEPRECATED_MODEL_ALIASES.get(raw_model, raw_model)
+        if model != raw_model:
+            logger.info("Upgraded deprecated model '%s' -> '%s'.", raw_model, model)
+        base_url = str(work.get("base_url") or PROVIDER_BASE_URLS[provider]).strip()
+        choice = LLMChoice(provider, model, base_url, api_key, "synced_config", ollama_model, ollama_url, temp, max_tok)
+        llm_obj = OpenAICompatibleLLM(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            temperature=temp,
+            max_tokens=max_tok,
+        )
+        return llm_obj, choice
+
+    return None, None
+
+
 def build_llm_from_config(
     llm_cfg: Optional[Dict[str, Any]],
     configured_llm_providers: Optional[list[Dict[str, Any]]] = None,
     allow_env_fallback: Optional[bool] = None,
 ) -> tuple[Any, LLMChoice]:
-    """Build a per-call LLM from synced llm_override / platform llm_config."""
+    """Build a per-call LLM from synced llm_override / platform llm_config (with optional fallback chain)."""
+    from models.ollama_llm import FallbackLLM, OllamaLLM
+
     ollama_model = _setting("OLLAMA_MODEL", "qwen3:8b")
     ollama_url = _setting("OLLAMA_BASE_URL", "http://localhost:11434/v1")
     use_env = bool(allow_env_fallback)
@@ -166,39 +228,38 @@ def build_llm_from_config(
         choice = LLMChoice("ollama", ollama_model, ollama_url, "", "headless: awaiting synced LLM config", ollama_model, ollama_url)
         return build_llm(choice), choice
 
-    # Enrich override with credentials from configured_providers if api_key wasn't on the override
-    if provider != "ollama" and not _valid_key(cfg.get("api_key")):
-        for item in (configured_llm_providers or []):
-            if str(item.get("provider") or "").strip().lower() == provider and _valid_key(item.get("api_key")):
-                cfg["api_key"] = item.get("api_key")
-                if not cfg.get("base_url") and item.get("base_url"):
-                    cfg["base_url"] = item.get("base_url")
-                if not cfg.get("model") and item.get("model"):
-                    cfg["model"] = item.get("model")
-                break
-        if use_env and not _valid_key(cfg.get("api_key")):
-            env_key = _setting(f"{provider.upper()}_API_KEY")
-            if _valid_key(env_key):
-                cfg["api_key"] = env_key
+    primary_llm, primary_choice = _build_single_llm_from_cfg(
+        cfg,
+        configured_llm_providers=configured_llm_providers,
+        allow_env_fallback=use_env,
+    )
 
-    temp = float(cfg["temperature"]) if cfg.get("temperature") is not None else None
-    max_tok = int(cfg["max_tokens"]) if cfg.get("max_tokens") is not None else None
+    fb_cfg = cfg.get("fallback") if isinstance(cfg.get("fallback"), dict) else None
+    fb_llm, fb_choice = (
+        _build_single_llm_from_cfg(
+            fb_cfg,
+            configured_llm_providers=configured_llm_providers,
+            allow_env_fallback=use_env,
+        )
+        if fb_cfg
+        else (None, None)
+    )
 
-    if provider == "ollama":
-        model = str(cfg.get("model") or ollama_model).strip()
-        base_url = str(cfg.get("base_url") or ollama_url).strip()
-        choice = LLMChoice("ollama", model, base_url, "", "synced_config", model, base_url, temp, max_tok)
-        return build_llm(choice), choice
+    if primary_llm is not None and primary_choice is not None:
+        local = OllamaLLM(model=primary_choice.ollama_model, base_url=primary_choice.ollama_base_url, think=False)
+        if fb_llm is not None and fb_choice is not None:
+            fb_chain = FallbackLLM(primary_llm=fb_llm, fallback_llm=local) if fb_choice.is_cloud else fb_llm
+            return FallbackLLM(primary_llm=primary_llm, fallback_llm=fb_chain), primary_choice
+        if primary_choice.is_cloud:
+            return FallbackLLM(primary_llm=primary_llm, fallback_llm=local), primary_choice
+        return primary_llm, primary_choice
 
-    api_key = str(cfg.get("api_key") or "").strip()
-    if provider in PROVIDER_BASE_URLS and _valid_key(api_key):
-        raw_model = str(cfg.get("model") or PROVIDER_DEFAULT_MODELS.get(provider, "gpt-4o-mini")).strip()
-        model = _DEPRECATED_MODEL_ALIASES.get(raw_model, raw_model)
-        if model != raw_model:
-            logger.info("Upgraded deprecated model '%s' -> '%s'.", raw_model, model)
-        base_url = str(cfg.get("base_url") or PROVIDER_BASE_URLS[provider]).strip()
-        choice = LLMChoice(provider, model, base_url, api_key, "synced_config", ollama_model, ollama_url, temp, max_tok)
-        return build_llm(choice), choice
+    if fb_llm is not None and fb_choice is not None:
+        logger.warning("Primary LLM provider '%s' unavailable; promoting configured fallback '%s'.", provider, fb_choice.provider)
+        if fb_choice.is_cloud:
+            local = OllamaLLM(model=fb_choice.ollama_model, base_url=fb_choice.ollama_base_url, think=False)
+            return FallbackLLM(primary_llm=fb_llm, fallback_llm=local), fb_choice
+        return fb_llm, fb_choice
 
     if use_env:
         logger.warning("Synced LLM provider '%s' missing valid credentials; falling back to env selection.", provider)

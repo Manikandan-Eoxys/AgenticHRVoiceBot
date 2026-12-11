@@ -42,12 +42,23 @@ def render_pjsip_tenants(store: ReplicaStore) -> str:
 
         # 1. Inbound SIP Trunk
         inbound = telephony.get("inbound_sip_trunk") or sip_trunks.get("inbound") or {}
+        in_ips = inbound.get("allowedIps") or inbound.get("allowed_ips") or []
+        in_user = inbound.get("authUsername") or inbound.get("username")
+        in_pass = inbound.get("authPassword") or inbound.get("password") or ""
         in_name = _safe_id(str(inbound.get("trunkName") or inbound.get("trunk_name") or ""))
+        if not in_name and (in_ips or in_user):
+            provider = str(telephony.get("sip_trunk_provider") or "").strip().lower()
+            in_name = _safe_id(f"{provider}-inbound" if provider else f"{tenant_key}-inbound")
         if in_name and in_name not in seen_sections:
             seen_sections.add(in_name)
             codecs = inbound.get("allowedCodecs") or inbound.get("allowed_codecs") or ["ulaw", "alaw"]
             ctx = str(inbound.get("context") or "hr-voicebot-inbound").strip()
-            auth_mode = str(inbound.get("identifyBy") or inbound.get("inboundAuthMode") or "ip").strip().lower()
+            auth_mode = str(
+                inbound.get("identifyBy")
+                or inbound.get("inboundAuthMode")
+                or inbound.get("auth_mode")
+                or "ip"
+            ).strip().lower()
             lines.append(f"; --- Tenant '{tenant_key}' Inbound Trunk ---")
             lines.append(f"[{in_name}]")
             lines.append("type=endpoint")
@@ -59,34 +70,49 @@ def render_pjsip_tenants(store: ReplicaStore) -> str:
             lines.append("force_rport=yes")
             lines.append("rewrite_contact=yes")
             lines.append("rtp_symmetric=yes")
-            if auth_mode in ("credentials", "auth_username", "userpass") and inbound.get("authUsername"):
+            if auth_mode in ("credentials", "auth_username", "userpass") and in_user:
                 lines.append(f"auth={in_name}-auth")
                 lines.append("")
                 lines.append(f"[{in_name}-auth]")
                 lines.append("type=auth")
                 lines.append("auth_type=userpass")
-                lines.append(f"username={inbound.get('authUsername')}")
-                lines.append(f"password={inbound.get('authPassword') or ''}")
+                lines.append(f"username={in_user}")
+                lines.append(f"password={in_pass}")
             else:
                 lines.append("identify_by=ip")
-                ips = inbound.get("allowedIps") or inbound.get("allowed_ips") or []
-                if ips:
+                if in_ips:
                     lines.append("")
                     lines.append(f"[{in_name}-identify]")
                     lines.append("type=identify")
                     lines.append(f"endpoint={in_name}")
-                    for ip in ips:
+                    for ip in in_ips:
                         lines.append(f"match={str(ip).strip()}")
             lines.append("")
 
         # 2. Outbound SIP Trunk
         outbound = telephony.get("outbound_sip_trunk") or sip_trunks.get("outbound") or {}
-        out_name = _safe_id(str(outbound.get("trunkName") or outbound.get("trunk_name") or ""))
-        sip_host = str(outbound.get("sipHost") or outbound.get("sip_host") or "").strip()
+        sip_host = str(outbound.get("sipHost") or outbound.get("sip_host") or outbound.get("host") or "").strip()
+        out_name = _safe_id(
+            str(
+                outbound.get("trunkName")
+                or outbound.get("trunk_name")
+                or telephony.get("outbound_trunk_endpoint")
+                or ""
+            )
+        )
+        if sip_host and not out_name:
+            out_name = _safe_id(f"{tenant_key}-outbound")
         if out_name and sip_host and out_name not in seen_sections:
             seen_sections.add(out_name)
             transport = str(outbound.get("transport") or "tls").strip().lower()
-            port = int(outbound.get("sipPort") or outbound.get("sip_port") or (5061 if transport == "tls" else 5060))
+            port = int(
+                outbound.get("sipPort")
+                or outbound.get("sip_port")
+                or outbound.get("port")
+                or (5061 if transport == "tls" else 5060)
+            )
+            out_user = outbound.get("authUsername") or outbound.get("username")
+            out_pass = outbound.get("authPassword") or outbound.get("password") or ""
             codecs = outbound.get("allowedCodecs") or outbound.get("allowed_codecs") or ["ulaw", "alaw"]
             lines.append(f"; --- Tenant '{tenant_key}' Outbound Trunk ---")
             lines.append(f"[{out_name}]")
@@ -97,7 +123,7 @@ def render_pjsip_tenants(store: ReplicaStore) -> str:
             for c in codecs:
                 lines.append(f"allow={_safe_id(str(c))}")
             lines.append(f"aors={out_name}-aor")
-            if outbound.get("authUsername"):
+            if out_user:
                 lines.append(f"outbound_auth={out_name}-auth")
             lines.append("direct_media=no")
             lines.append("force_rport=yes")
@@ -107,13 +133,13 @@ def render_pjsip_tenants(store: ReplicaStore) -> str:
             lines.append(f"[{out_name}-aor]")
             lines.append("type=aor")
             lines.append(f"contact=sip:{sip_host}:{port};transport={transport}")
-            if outbound.get("authUsername"):
+            if out_user:
                 lines.append("")
                 lines.append(f"[{out_name}-auth]")
                 lines.append("type=auth")
                 lines.append("auth_type=userpass")
-                lines.append(f"username={outbound.get('authUsername')}")
-                lines.append(f"password={outbound.get('authPassword') or ''}")
+                lines.append(f"username={out_user}")
+                lines.append(f"password={out_pass}")
             lines.append("")
 
         # 3. Softphone Extensions
@@ -230,7 +256,7 @@ def sync_asterisk_configs(
     """Write dynamic Asterisk include files and optionally reload PJSIP & dialplan."""
     target_dir = Path(output_dir or os.getenv("ASTERISK_DYNAMIC_DIR", "/etc/asterisk"))
     if not target_dir.exists() or not os.access(target_dir, os.W_OK):
-        logger.debug("[ASTERISK_SYNC] Skipping write; directory not writable: %s", target_dir)
+        logger.warning("[ASTERISK_SYNC] Skipping write; directory not writable: %s", target_dir)
         return {"written": False, "reason": "dir_not_writable", "dir": str(target_dir)}
 
     plat = store.get_platform_config() or {}
@@ -253,8 +279,14 @@ def sync_asterisk_configs(
     if should_reload:
         for cmd in (["asterisk", "-rx", "pjsip reload"], ["asterisk", "-rx", "dialplan reload"]):
             try:
-                subprocess.run(cmd, check=False, timeout=5, capture_output=True)
-                reloaded = True
+                res = subprocess.run(cmd, check=False, timeout=5, capture_output=True, text=True)
+                if res.returncode != 0:
+                    res = subprocess.run(["sudo", "-n", *cmd], check=False, timeout=5, capture_output=True, text=True)
+                if res.returncode == 0:
+                    reloaded = True
+                else:
+                    err_msg = (res.stderr or res.stdout or "").strip()
+                    logger.warning("[ASTERISK_SYNC] Reload command failed (%s, rc=%s): %s", cmd, res.returncode, err_msg)
             except Exception as exc:
                 logger.warning("[ASTERISK_SYNC] Reload command failed (%s): %s", cmd, exc)
 
